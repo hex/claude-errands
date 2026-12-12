@@ -4,6 +4,15 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.1
+
+### Changed
+- The button's planning prompt now names where Claude looks for unfinished work: the conversation, the session notes and open branches. It keeps the empty-prompt question apart from the split plan and states its limits in plain words: a session takes one brief at a time and a worktree takes one job.
+
+### Fixed
+- The agents line, its warnings and the button now come before the prompt footer's own modes instead of after them, so keys another plugin pins to the footer's right end stay at the screen's right edge.
+- `send`, `wait` and `targets` no longer fail with `stdout maxBuffer length exceeded` when the machine's process list passes 1 MiB, as it does when dozens of agent shells with long command lines are running. The `ps` and `lsof` reads that find the Codex daemon now accept up to 64 MiB, and output past that names the program in the error.
+
 ## 2026.11.7
 
 ### Added

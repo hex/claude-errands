@@ -8,13 +8,18 @@ import WebSocket from '#ws'
 
 const run = promisify(execFile)
 const CALL_TIMEOUT_MS = 15_000
+// The process list ps prints can pass Node's 1 MiB default when many processes carry long argument lists.
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 
 export const runWithTimeout = async (program: string, args: string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> => {
   const signal = AbortSignal.timeout(timeoutMs)
   try {
-    return await run(program, args, { signal, killSignal: 'SIGKILL' })
+    return await run(program, args, { signal, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT_BYTES })
   } catch (error) {
     if (signal.aborted) throw new Error(`${program} did not finish within ${timeoutMs} ms`, { cause: error })
+    if (error instanceof RangeError && 'code' in error && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      throw new Error(`${program} wrote more than ${MAX_OUTPUT_BYTES} bytes to stdout`, { cause: error })
+    }
     throw error
   }
 }

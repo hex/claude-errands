@@ -18,6 +18,15 @@ test('a program that finishes before its timeout returns stdout', { timeout: 700
   assert.equal(stdout, 'ok\n')
 })
 
+test('a program that writes more than a mebibyte returns all of it', { timeout: 7000 }, async () => {
+  const { stdout } = await runWithTimeout('/usr/bin/head', ['-c', '2000000', '/dev/zero'], 5000)
+  assert.equal(stdout.length, 2_000_000)
+})
+
+test('a program that writes past the output limit rejects with the program and limit', { timeout: 15000 }, async () => {
+  await assert.rejects(runWithTimeout('/usr/bin/head', ['-c', String(65 * 1024 * 1024), '/dev/zero'], 10000), { message: '/usr/bin/head wrote more than 67108864 bytes to stdout' })
+})
+
 test('a frame that is not JSON rejects the call with the method name', async () => {
   const socket = join(realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-daemon-'))), 'sock')
   const http = createServer()

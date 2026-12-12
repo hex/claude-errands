@@ -46,7 +46,8 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The agents line, each failed check and the button at the right end of the prompt footer, after the modes the engine draws there.
+  // The agents line, each failed check and the button at the right end of the prompt footer, before the footer the engine and other
+  // mods drew: a mod that anchors keys at that footer's right end keeps them at the row's right end.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     const state = await read($, nearby)
     const sessions = openSessions(state)
@@ -62,8 +63,8 @@ export const register: Register = on => {
     if (sessions.length === 0) {
       return (
         <Box flexDirection="row" justifyContent="flex-end" gap={2}>
-          {footer}
           {warnings}
+          {footer}
         </Box>
       )
     }
@@ -78,12 +79,12 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="row" justifyContent="flex-end" gap={2}>
-        {footer}
         {line}
         {warnings}
         <Button key="hand-off" label={button.label} onPress={() => handOff($, button.name, sessions)}>
           <Text color={button.color}>{button.label}</Text>
         </Button>
+        {footer}
       </Box>
     )
   })
@@ -405,8 +406,8 @@ async function handOff($: EngineInterface, name: string, sessions: NearbySession
 function planningPrompt(sessions: NearbySession[], task: string): string {
   // Quoted, as in the note, so a directory name holding a newline cannot add a line to the person's prompt.
   const open = sessions.map(session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)}`).join(', ')
-  const plan = 'If the work is too small to split, say so. Otherwise plan the split: what each brief covers and what you keep; what can run at once (one turn per session, one job per worktree, --target on every send) and what has to wait; the rough size of each part. Show me the plan, then ask me with AskUserQuestion whether to send it as planned, change the split, or do it all here. Send nothing until I answer.'
-  if (task === '') return `Agent sessions open here: ${open}. If nothing is in progress, say so and ask me with AskUserQuestion what to work on, offering the likely next tasks. ${plan}`
+  const plan = 'If the work is too small to split, say so.\n\nOtherwise say what each brief covers and what you keep, which parts can run at once and which must wait (a session takes one brief at a time, a worktree one job), and the rough size of each. Then ask me with AskUserQuestion: send as planned, change the split, or do it all here. Send nothing until I answer.'
+  if (task === '') return `Agent sessions open here: ${open}. Look for unfinished work in this conversation, the session notes and open branches. If there is none, say so and ask me with AskUserQuestion what to work on next, offering the likely tasks. ${plan}`
   return `${task}\n\nPlan how we split this task with the agent sessions open here: ${open}. ${plan}`
 }
 
