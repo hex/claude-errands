@@ -2,7 +2,7 @@
   "modules": ["./register.tsx"],
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/src/record-mode.ts\"", "timeout": 10 }] }
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "NODE_COMPILE_CACHE=\"$TMPDIR/node-compile-cache\" node \"${CLAUDE_PLUGIN_ROOT}/src/record-mode.ts\"", "timeout": 10 }] }
     ]
   }
 }

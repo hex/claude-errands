@@ -4,6 +4,11 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.3
+
+### Changed
+- The hook that records Claude's permission mode takes about 50 ms before each Bash command instead of 110 ms. It keeps Node's compiled code in `$TMPDIR/node-compile-cache`.
+
 ## 2026.12.2
 
 ### Added
