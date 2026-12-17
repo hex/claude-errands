@@ -71,6 +71,18 @@ test('a file modified before the job and restored since is outside the allow-lis
   repo.run('checkout', '--', 'other.txt')
   assert.deepEqual(reportChanges(repo.dir, baseline, ['src/**']).outsideAllowList, ['other.txt'])
 })
+test('files modified before the job are matched by name, whatever characters the name holds', () => {
+  const repo = scratch()
+  for (const name of ['line\nbreak.txt', '"quoted.txt', 'glob[1].txt', 'plain.txt']) repo.write(name, 'before\n')
+  repo.write('other.txt', 'two\n')
+  repo.write('staged.txt', 'staged\n')
+  repo.run('add', 'staged.txt')
+  const baseline = captureBaseline(repo.dir)
+  repo.write('plain.txt', 'changed\n')
+  repo.run('add', 'other.txt')
+  const report = reportChanges(repo.dir, baseline, ['src/**'])
+  assert.deepEqual([report.outsideAllowList, report.modifiedBefore], [['other.txt', 'plain.txt'], ['"quoted.txt', 'glob[1].txt', 'line\nbreak.txt', 'staged.txt']])
+})
 test('a rename is reported under both paths, spaces intact', () => {
   const repo = scratch()
   const baseline = captureBaseline(repo.dir)

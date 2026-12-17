@@ -24,11 +24,28 @@ const nulSeparated = (output: string): string[] => output.split('\0').filter(ent
 const dirtyPaths = (worktree: string): string[] =>
   nulSeparated(git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames')).map(entry => entry.slice(3))
 
-// Working tree and index together: a path counts as untouched only when neither changed since the baseline.
-const contentHash = (worktree: string, path: string): string => {
-  const working = existsSync(join(worktree, path)) ? git(worktree, 'hash-object', '--', path).trim() : 'deleted'
-  const staged = git(worktree, 'ls-files', '--stage', '-z', '--', path).split('\0').filter(entry => entry !== '').map(entry => entry.split(/\s+/, 2).join(' ')).join(',')
-  return `${working} index:${staged === '' ? 'absent' : staged}`
+// Working tree and index together: a path counts as untouched only when neither changed since the baseline. One git
+// run hashes the working tree and one lists the index, whatever the number of paths: a session folder can hold
+// thousands of untracked files, and two runs per path took minutes there. hash-object --stdin-paths reads one path per
+// line and unquotes a line that starts with a double quote, so such a path is hashed on its own.
+const contentHashes = (worktree: string, paths: string[]): [string, string][] => {
+  if (paths.length === 0) return []
+  const present = paths.filter(path => existsSync(join(worktree, path)))
+  const listable = present.filter(path => !path.includes('\n') && !path.startsWith('"'))
+  const working = new Map<string, string>()
+  if (listable.length > 0) {
+    const hashes = execFileSync('git', ['-C', worktree, 'hash-object', '--stdin-paths'], { input: listable.map(path => `${path}\n`).join(''), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(line => line !== '')
+    if (hashes.length !== listable.length) throw new Error(`git hash-object --stdin-paths in ${worktree} gave ${hashes.length} hashes for ${listable.length} paths`)
+    hashes.forEach((hash, index) => working.set(listable[index] ?? '', hash))
+  }
+  for (const path of present) if (!working.has(path)) working.set(path, git(worktree, 'hash-object', '--', path).trim())
+  const staged = new Map<string, string[]>()
+  for (const entry of nulSeparated(git(worktree, 'ls-files', '--stage', '-z'))) {
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    staged.set(path, [...staged.get(path) ?? [], entry.slice(0, tab).split(/\s+/, 2).join(' ')])
+  }
+  return paths.map(path => [path, `${working.get(path) ?? 'deleted'} index:${staged.get(path)?.join(',') ?? 'absent'}`])
 }
 
 // A branch whose commits the base already holds can bring nothing in, so it is not recorded. A remote's HEAD is left
@@ -39,7 +56,7 @@ export const branchesAhead = (repository: string, baseCommit: string): Record<st
 
 export const captureBaseline = (worktree: string): Baseline => {
   const baseCommit = git(worktree, 'rev-parse', 'HEAD').trim()
-  return { baseCommit, dirty: Object.fromEntries(dirtyPaths(worktree).map(path => [path, contentHash(worktree, path)])), branchesAtSend: branchesAhead(worktree, baseCommit) }
+  return { baseCommit, dirty: Object.fromEntries(contentHashes(worktree, dirtyPaths(worktree))), branchesAtSend: branchesAhead(worktree, baseCommit) }
 }
 
 const shortName = (ref: string): string => ref.replace(/^refs\/(heads|remotes)\//, '')
@@ -77,10 +94,11 @@ export const reportChanges = (worktree: string, baseline: Baseline, allowedPaths
   const outsideAllowList: string[] = []
   const modifiedBefore: string[] = []
   const broughtInPaths: string[] = []
-  for (const path of candidates) {
-    if (allowedPaths.some(glob => matchesGlob(path, glob))) continue
+  const reported = candidates.filter(path => !allowedPaths.some(glob => matchesGlob(path, glob)))
+  const hashesNow = new Map(contentHashes(worktree, reported.filter(path => baseline.dirty[path] !== undefined && !committed.has(path))))
+  for (const path of reported) {
     const before = baseline.dirty[path]
-    const untouched = before !== undefined && !committed.has(path) && contentHash(worktree, path) === before
+    const untouched = before !== undefined && !committed.has(path) && hashesNow.get(path) === before
     const broughtIn = changedSinceUpstream !== null && committed.has(path) && !changedSinceUpstream.has(path) && before === undefined && !dirtyNow.has(path)
     ;(untouched ? modifiedBefore : broughtIn ? broughtInPaths : outsideAllowList).push(path)
   }

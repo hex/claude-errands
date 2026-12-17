@@ -4,6 +4,11 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.4
+
+### Fixed
+- `send` and `wait` fingerprint the files that were already changed with two git runs instead of two per file. In a folder with 1,900 untracked files (2.7 GB), each took about 2 minutes. Now `send` takes about 10 seconds there and `wait` about 5.
+
 ## 2026.12.3
 
 ### Changed
