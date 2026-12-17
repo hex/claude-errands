@@ -2,13 +2,13 @@
 
 # claude-errands
 
-A Claude Code plugin that hands a written brief to a live Codex session, waits for that turn to end, and reports how it ended. Claude plans and reviews. Codex does the work in its own session, where you see it and answer its approvals. For one-shot headless Codex tasks, use the `codex` plugin instead.
+A Claude Code plugin for splitting a task with a live Codex, pi or omp session. Claude sends the agent a written brief and builds its own part in parallel. You can watch the agent work and answer approvals in its session. The plugin reports how the turn ended. Claude checks that the parts fit and merges them. For one-shot headless Codex tasks, use the `codex` plugin instead.
 
 [Quick start](#quick-start) · [What it writes](#what-it-writes-and-what-it-never-does) · [Reference](docs/REFERENCE.md) · [Architecture](docs/ARCHITECTURE.md) · [Testing](TESTING.md)
 
 ## Quick start
 
-You need macOS, git, Node 25 or newer on the `PATH` Claude Code starts with, and codex-cli 0.163.0.
+You need macOS, git, Node 25 or newer on the `PATH` Claude Code starts with, and codex-cli 0.178.0.
 
 1. Install the plugin in Claude Code:
 
@@ -41,21 +41,19 @@ It links the extension into `~/.pi/agent/extensions/` and `~/.omp/agent/extensio
 
 ## What happens next
 
-Claude plans how to split the work: what goes to Codex, what Claude keeps, and what can run at the same time. It shows you the plan and asks before sending anything. If you typed something in the prompt before pressing the button, that is the task. If the work is too small to split, Claude says so.
+The button uses your draft as the task. If the work is too small to split, Claude says so. Otherwise Claude names its own part, worktree and branch and says what goes to Codex. The plan gives the rough size of each part, what can run at once, what must wait and the merge order. Claude asks you to choose whether to send as planned, change the split, or do it all here. Nothing goes out until you answer.
 
-Each part that goes to Codex becomes a brief: the worktree and branch to work in, the paths Codex may change, the test command, and the work. A brief can also ask Codex to create a fresh worktree for the job. Claude shows you each brief, sends it, and waits in the background.
+Each brief names the worktree and branch, the paths Codex may change, the test command and the work. A brief can also ask Codex to create a fresh worktree for the job. Claude shows you each brief, sends it and starts waiting in the background. Claude and Codex each build and check their part in separate worktrees. They edit different paths.
 
-While Codex works, the line in the prompt footer shows a spinner and how long the turn has run, such as `Codex ⠋ 01a1b2c3 (.) working 2m14s`, or `needs approval` when Codex waits on you in its own pane. When a Codex session starts waiting on you, Claude Code also sends a notification through your terminal, or shows a toast when it cannot. When the turn ends, Claude gets the outcome and reviews the work. From a test run:
+While Codex works, the line in the prompt footer shows a spinner and how long the turn has run, such as `Codex ⠋ 01a1b2c3 (.) working 2m14s`, or `needs approval` when Codex waits on you in its own pane. When a Codex session starts waiting on you, Claude Code also sends a notification through your terminal, or shows a toast when it cannot. When the turn ends, Claude gets the outcome. Here is what one run printed.
 
 ```text
-Job: errand-d6d4ad13-1a34-45a4-9242-d20cfc77e305
-Outcome: done
+Job: errand-10efec9b-67af-4508-9c76-0aa9b1678945
+Outcome: completed
 Final answer:
-Created `src/7e2f1224.txt` containing `7e2f1224` and committed as `1834ba1` with message `add 7e2f1224`. Test command passed. Nothing pushed.
-
-RESULT: done
+Created `notes/58da0f88.txt` containing `58da0f88` and committed it as `9f0dbb8` with message `add 58da0f88`. Test passed. Working tree clean. Nothing pushed.
 Commits:
-  1834ba1 add 7e2f1224
+  9f0dbb8 add 58da0f88
 Outside allow-list:
   none
 Modified before this job:
@@ -63,7 +61,7 @@ Modified before this job:
 Uncommitted changes: no
 ```
 
-The outcome is `done`, `question` or `declined` when Codex says so on the last line of its answer. `done` is Codex's claim, so Claude still reviews the commits. Every command, outcome and brief rule is in the [reference](docs/REFERENCE.md).
+The outcome is how Codex's turn ended. Claude reads the final answer to tell finished work from a question or a refusal. Claude checks the commits and change report before merging. Every command, outcome and brief rule is in the [reference](docs/REFERENCE.md).
 
 ## Examples
 
@@ -73,7 +71,7 @@ The outcome is `done`, `question` or `declined` when Codex says so on the last l
    Add a --json flag to targets and cover it with tests.
    ```
 
-   Claude offers a choice before starting implementation: hand the task to the named Codex session or do it here. Choosing Codex approves the handoff. Claude shows you the brief and sends it in the same turn.
+   Claude proposes a split before starting. You can send as planned, change the split, or do it all here. Choosing the split approves its briefs. Claude shows you each brief and sends it in the same turn.
 
 2. Type this draft in the prompt box without submitting it:
 
@@ -91,18 +89,29 @@ The outcome is `done`, `question` or `declined` when Codex says so on the last l
 
    With Codex open, Claude shows the same split plan and choices as the button. If the task is too small to split, Claude says so.
 
+## What the mod runs and sends
+
+The mod is the hooks module `hooks/register.tsx`, which draws the footer line and the button.
+
+- It runs one program, `node <plugin folder>/src/cli.ts nearby <project folder>`, from the plugin folder. It runs it every 5 to 60 seconds and stops it after 20 seconds. That program lists the Codex, pi and omp sessions working in or below the project folder. It reads Codex's process list and asks the Codex daemon and the pi and omp sessions over their local sockets, and contacts no network service.
+- It reads that program's output (each session's agent, id, folder and status), the draft in your prompt box when you press the button, and the two values it keeps in Claude Code's state.
+- It sends this to Claude, in your current conversation: the note listing open sessions beside your next message, the text of `/claude-errands:work-with-codex`, and, when you press the button, a planning prompt with your draft and each open session's agent, id and folder, submitted as your own message. Claude Code sends these to Anthropic as it does any message.
+- It sends a session's name or short id and its folder to your desktop as a notification, or a toast in Claude Code, when the session starts waiting for approval.
+- It sends nothing else, and makes no network request.
+
 ## What it writes and what it never does
 
-- It keeps its job records, a copy of each brief, the thread each Claude session sends to, and worktree locks under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`. With the pi/omp extension installed, each open pi or omp TUI session keeps a Unix socket in `live/` there, a directory only you can read.
+- It keeps its job records, a copy of each brief, the thread each Claude session sends to, each Claude session's permission mode, and its locks under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`. With the pi/omp extension installed, each open pi or omp TUI session keeps a Unix socket in `live/` there, a directory only you can read.
 - `setup-pi`, which runs only when you run it, adds one symlink each to `~/.pi/agent/extensions/` and `~/.omp/agent/extensions/`. It replaces only its own link and never another file.
-- It writes nothing into your repositories. Codex makes the changes, in the worktree the brief names.
+- The plugin writes nothing into your repositories. Claude and the agent each edit their own worktree.
+- For a Codex job, `send` changes the thread's approval and network settings to match Claude's permission mode, for that job only. Codex can ask for approval less often, and in `auto` and `bypassPermissions` reach the network. The folders Codex may write stay as the session has them. `wait`, `abandon` and `targets` put back what the job changed. Details are in the [reference](docs/REFERENCE.md#job-settings).
 - The plugin contacts no network service itself. It talks to the Codex daemon over its local socket, and to pi and omp sessions over their sockets in `live/`. The brief and the code Codex reads then go to OpenAI through your Codex account, as with any Codex turn.
-- It runs `node` to list nearby Codex, pi and omp sessions, `ps` to find the managed Codex daemon, and `lsof` to find its local socket. Checks run every 5 to 60 seconds in every Claude Code session that loads the plugin.
+- It runs `node` to list nearby Codex, pi and omp sessions, `ps` to find the managed Codex daemon, and `lsof` to find its local socket. Checks run every 5 to 60 seconds in every Claude Code session that loads the plugin. Its `PreToolUse` hook runs `node` before each Bash command Claude runs, to record Claude's permission mode. `send` runs `ps` to check that record.
 - Its `prompt.submit` hook adds a plain text note beside your next message when the set of open Codex, pi and omp sessions changes.
 - Its `skill.prompt` hook supplies the text of `/claude-errands:work-with-codex`. The button submits a planning prompt with your draft and each open session's agent, id and folder.
 - It raises a native notification when a Codex, pi or omp session starts waiting for approval. If no notification goes out, it shows a toast.
-- It reads `CODEX_HOME` to find the daemon, `XDG_STATE_HOME` for its state directory, and `CLAUDE_CODE_SESSION_ID` to remember the target for your Claude session. The pi and omp extension reads `PI_CODING_AGENT` to tell pi from omp, and `XDG_STATE_HOME` for the same state directory. None is a credential.
-- The plugin tells Claude to ask you before it hands implementation work to one of the open sessions, and to show you every brief before it sends one.
+- It reads `CODEX_HOME` to find the daemon, `XDG_STATE_HOME` for its state directory, `CLAUDE_CODE_SESSION_ID` to remember the target for your Claude session and find its permission mode, and `CLAUDE_CONFIG_DIR` to find Claude Code's settings. `send` reads Claude Code's settings files only to see whether Claude's sandbox is on. The pi and omp extension reads `PI_CODING_AGENT` to tell pi from omp, and `XDG_STATE_HOME` for the same state directory. None is a credential.
+- Claude asks once per task how to split implementation work unless you already said how. Claude shows you every brief before sending it.
 - It never sends a job twice and never stops an agent's turn. `abandon` frees the worktree for another job, and a pi or omp job that has not started yet never starts.
 - The pi and omp extension writes `agent-jobs/` beside `live/` in the state directory: one record per brief it took, readable only by you. It starts a brief only from such a record and the job record `send` wrote; nothing a client sends over the socket becomes a message.
 
@@ -111,10 +120,12 @@ For an open session, the full note is below. `<agent>` is `Codex`, `pi` or `omp`
 ```text
 Live agent sessions are open inside your working directory:
 - <agent> session <target id>, cwd "<folder>"
-The person keeps these sessions open to split the work with you. When work goes to one of them, you plan, write briefs and review, and the agent in that session writes the code.
-Before starting implementation work, ask the person once per task with AskUserQuestion whether to hand it to one of these sessions or do it here, with the session it would go to as the first option. Do not ask when the person already said where the work goes, or for questions, reviews and one-line fixes, which you handle here. Any other change to the code counts as implementation work, however small it looks.
-When the person picks a session, write the brief with the claude-errands:brief skill and send it with the claude-errands:send skill, passing --target <target id> on every send, the id as listed above.
-Show the person each brief, then send it in the same turn without asking again: choosing the session is the approval. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.
+The person keeps these sessions open so you and the agents can split the work.
+Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here.
+Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.
+For each agent, write the brief with the claude-errands:brief skill and send it with the claude-errands:send skill, passing --target <target id> on every send, the id as listed above.
+Choosing the split is the approval for its briefs. Show the person each brief and send it in the same turn without asking again.
+Build and check your part while you wait. Check each agent's commits and change report. Check that the parts fit and merge them. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.
 ```
 
 ## Troubleshooting
@@ -128,7 +139,7 @@ Show the person each brief, then send it in the same turn without asking again: 
 
 ## Privacy
 
-- Job records and a copy of each brief stay on your machine under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`. They stay until you delete them; claude-errands removes only released worktree locks.
+- Job records, a copy of each brief, and each Claude session's latest permission mode stay on your machine under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`. They stay until you delete them; claude-errands removes only released worktree locks.
 - A brief and the code Codex reads go to OpenAI through your own Codex account, as with any Codex turn.
 - The plugin contacts no network service itself. It has no telemetry or analytics, and sends nothing to its author.
 

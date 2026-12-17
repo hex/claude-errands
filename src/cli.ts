@@ -5,11 +5,13 @@ import { lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync,
 import { homedir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { decideAccess, type DecideAccess } from './access.ts'
 import { agentsTransport, listAgentSessions, type StrayFile } from './agents.ts'
 import { parseBrief } from './brief.ts'
-import { codexTransport } from './codex.ts'
+import { codexTransport, restoreSettings } from './codex.ts'
 import { NoDaemonError } from './daemon.ts'
-import { claimWorktree, firstStep, loadJob, openJobFor, rememberTarget, rememberedTarget, recordedWorkspace, resolveWorkspace, saveJob, settleJob, stateDir, threadRefusal, worktreeHolds, type Job, type Outcome } from './job.ts'
+import { claimWorktree, firstStep, loadJob, needsRestore, openJobFor, pendingSettings, rememberTarget, rememberedTarget, recordDelivery, recordedWorkspace, recordSettings, resolveWorkspace, saveJob, settleJob, stateDir, threadRefusal, worktreeHolds, type Job, type Outcome, type RecordedSettings, type StoredJob, type StoredOutcome, type WrittenJob } from './job.ts'
+import { claudeSettingsSources, readClaudeAccess } from './mode.ts'
 import { captureOutcome } from './outcome.ts'
 import { SendRefusedError, TargetClosedError, type Target, type Transport } from './transport.ts'
 
@@ -43,14 +45,9 @@ const messageFor = (job: Omit<Job, 'message'>): string => {
   const step = firstStep(job)
   return [
     ...(step === null ? [] : [step]),
-    `Read ${job.briefCopy} in full and do exactly what it says. This is job ${job.id}.`,
+    `Claude handed you this part of the task and is building another part in parallel. Read ${job.briefCopy} in full. This is your share of the work. Build and check it. If anything in the brief is wrong or blocks your work, say so in your final message. This is job ${job.id}.`,
     // A thread in the folder above the worktree starts in the wrong repository.
     `Work only in ${job.worktree}; run every command and git command there.`,
-    'End your final message with exactly one of these lines, alone on the last line:',
-    'RESULT: done',
-    'RESULT: question',
-    'RESULT: declined',
-    'Use "question" if you need an answer before you can finish, and "declined" if you chose not to do some or all of the work; in both cases say why above the line.',
   ].join('\n')
 }
 
@@ -89,12 +86,17 @@ const chooseTarget = async (given: string | undefined): Promise<string> => {
     : `--target is required: no target is remembered for this Claude session. Loaded threads:\n${listing}`)
 }
 
-const send = async (briefPath: string, givenTarget: string | undefined): Promise<void> => {
+const describeSettings = (change: RecordedSettings): string => change.kind === 'unchanged'
+  ? `Settings unchanged. ${change.reason}`
+  : `Settings widened from ${JSON.stringify(change.prior)} to ${JSON.stringify(change.applied)}.${change.pending ? ` Restore pending because ${change.pending}` : change.restoredAt ? ' Settings restored.' : ''}`
+
+export const send = async (briefPath: string, givenTarget: string | undefined, accessFor: () => DecideAccess | null): Promise<void> => {
   const original = resolve(briefPath)
   // Read once: the copy the agent reads is these exact validated bytes.
   const text = readFileSync(original, 'utf8')
   const brief = parseBrief(text)
   const workspace = resolveWorkspace(brief.workspace)
+  const decide = accessFor()
   const { worktree } = workspace
   const open = openJobFor(worktree)
   if (open !== undefined) throw new Error(`worktree ${worktree} is held by job ${open.id}, which has no outcome yet; wait for it or run: abandon ${open.id}`)
@@ -111,7 +113,10 @@ const send = async (briefPath: string, givenTarget: string | undefined): Promise
     id, transport: agent, target, briefPath: original, briefCopy, ...recordedWorkspace(workspace), allowedPaths: brief.allowedPaths,
     sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null, sentAt: new Date().toISOString(), delivery: 'sending', outcome: null,
   }
-  const job: Job = { ...fields, message: messageFor(fields) }
+  const job: WrittenJob = {
+    ...fields, message: messageFor(fields),
+    settings: { kind: 'unchanged', reason: 'The send has not reached the settings check.' },
+  }
   saveJob(job)
   // The record exists before the claim, so a lock whose job has no record is a crashed send, not a live one.
   const holder = claimWorktree(worktree, id)
@@ -120,33 +125,47 @@ const send = async (briefPath: string, givenTarget: string | undefined): Promise
     throw new Error(`worktree ${worktree} is held by job ${holder}, which has no outcome yet; wait for it or run: abandon ${holder}`)
   }
   try {
-    await transport.send(target, id, job.message)
+    const change = await transport.send(target, id, job.message, {
+      decide,
+      beforeWiden: (prior, applied) => recordSettings(id, { kind: 'widened', prior, applied, restoredAt: null }),
+    })
+    if (change.kind === 'unchanged') recordSettings(id, change)
   } catch (sendError) {
     if (sendError instanceof TargetClosedError || sendError instanceof SendRefusedError) {
+      recordSettings(id, current => current?.kind === 'widened' ? undefined : { kind: 'unchanged', reason: sendError.message })
       settleJob(id, { kind: 'abandoned', finalMessage: null, error: sendError.message, changes: null, capturedAt: new Date().toISOString() }, 'refused')
       throw sendError
     }
     // A failed send does not prove the daemon rejected the job; ask it once whether the job is there.
     const state = await transport.poll(target, id).catch(() => ({ kind: 'lost' as const }))
     if (state.kind === 'lost' || state.kind === 'closed') {
-      saveJob({ ...loadJob(id), delivery: 'unknown' })
+      recordDelivery(id, 'unknown')
       throw new Error(`delivery of job ${id} is unknown and it was not sent again; check it with: wait ${id}`, { cause: sendError })
     }
   }
   // Only here: a target refused above must not become the next send's default.
   if (job.sessionId !== null) rememberTarget(job.sessionId, target)
-  saveJob({ ...loadJob(id), delivery: 'sent' })
+  recordDelivery(id, 'sent')
+  const settings = loadJob(id).settings
+  if (settings) console.error(oneLine(describeSettings(settings)))
   console.log(id)
 }
 
 const listed = (heading: string, lines: string[]): string => `${heading}:\n${lines.length === 0 ? '  none' : lines.map(line => `  ${line}`).join('\n')}`
 
-const render = (job: Job, outcome: Outcome): string => [
+export const settingsReport = (settings: RecordedSettings): string => {
+  if (settings.kind === 'unchanged') return oneLine(describeSettings(settings))
+  if (settings.droppedAt !== undefined) return 'Settings widened. Restore dropped. Set the prior settings by hand.'
+  return settings.restoredAt === null ? 'Settings widened and not yet restored.' : 'Settings widened and restored.'
+}
+
+const render = (job: StoredJob, outcome: StoredOutcome): string => [
   `Job: ${job.id}`,
   `Outcome: ${outcome.kind}`,
   ...(outcome.error === null ? [] : [`Error: ${outcome.error}`]),
   ...(outcome.userIntervened === true ? ['Person typed into the session during the run: yes'] : []),
   ...(outcome.resumedAfterRestart === true ? ['Resumed after a Codex server restart: yes'] : []),
+  ...(job.settings ? [settingsReport(job.settings)] : []),
   outcome.finalMessage === null ? 'Final answer: none (the turn had no final answer)' : `Final answer:\n${outcome.finalMessage}`,
   ...(outcome.changes === null ? [] : [
     listed('Commits', outcome.changes.commits),
@@ -157,9 +176,24 @@ const render = (job: Job, outcome: Outcome): string => [
   ]),
 ].join('\n')
 
+const reportOutcome = async (job: StoredJob, capture: () => StoredOutcome): Promise<void> => {
+  const failure = await restoreSettings(job).then(() => null, (error: unknown) =>
+    error instanceof Error ? error : new Error(String(error)))
+  let outcome: StoredOutcome
+  try {
+    outcome = capture()
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`${failure ? failure.message + '. ' : ''}thread ${job.target} job ${job.id} could not capture the outcome. ${reason}`)
+  }
+  console.log(render(loadJob(job.id), outcome))
+  if (failure) throw failure
+}
+
 const wait = async (id: string, intervalSeconds: number, timeoutMinutes: number): Promise<void> => {
   const job = loadJob(id)
-  if (job.outcome !== null) return console.log(render(job, job.outcome))
+  const { outcome } = job
+  if (outcome !== null) return reportOutcome(job, () => outcome)
   const transport = transportFor(job.transport)
   const deadline = Date.now() + timeoutMinutes * 60_000
   let lostPolls = 0
@@ -169,20 +203,21 @@ const wait = async (id: string, intervalSeconds: number, timeoutMinutes: number)
   let notAdmittedPolls = 0
   let notAdmittedAnnounced = false
   let backgroundJobAnnounced = false
-  const settle = (outcome: Outcome): void => {
+  const settle = (capture: () => Outcome): Promise<void> => reportOutcome(job, () => {
+    const captured = capture()
     // Another waiter, or abandon, may have settled the job meanwhile; the stored outcome wins.
-    const stored = settleJob(id, outcome, 'sent') ? outcome : loadJob(id).outcome
+    const stored = settleJob(id, captured, 'sent') ? captured : loadJob(id).outcome
     if (stored === null) throw new Error(`job ${id} has no outcome after settling`)
-    console.log(render(job, stored))
-  }
+    return stored
+  })
   for (;;) {
     const state = await transport.poll(job.target, id)
-    if (state.kind === 'ended') return settle(captureOutcome(job, state))
+    if (state.kind === 'ended') return settle(() => captureOutcome(job, state))
     // The job never ran, so there are no changes to report and no worktree it was to create.
-    if (state.kind === 'dropped') return settle({ kind: 'failed', finalMessage: null, error: state.reason, changes: null, capturedAt: new Date().toISOString() })
+    if (state.kind === 'dropped') return settle(() => ({ kind: 'failed', finalMessage: null, error: state.reason, changes: null, capturedAt: new Date().toISOString() }))
     if (state.kind === 'closed') throw new Error(`job ${id} has not started and ${state.reason}`)
     interruptedSince = state.kind === 'interrupted' ? interruptedSince ?? Date.now() : null
-    if (state.kind === 'interrupted' && interruptedSince !== null && Date.now() - interruptedSince >= INTERRUPTED_MS_BEFORE_FAILING) return settle(captureOutcome(job, state.ended))
+    if (state.kind === 'interrupted' && interruptedSince !== null && Date.now() - interruptedSince >= INTERRUPTED_MS_BEFORE_FAILING) return settle(() => captureOutcome(job, state.ended))
     lostPolls = state.kind === 'lost' ? lostPolls + 1 : 0
     if (lostPolls >= LOST_POLLS_BEFORE_FAILING) throw new Error(`job ${id} is in neither the queue nor the turns of ${job.target} on ${LOST_POLLS_BEFORE_FAILING} polls in a row`)
     approvalPolls = state.kind === 'waitingOnApproval' ? approvalPolls + 1 : 0
@@ -213,10 +248,28 @@ const wait = async (id: string, intervalSeconds: number, timeoutMinutes: number)
 const abandon = async (id: string): Promise<void> => {
   const job = loadJob(id)
   if (!settleJob(id, { kind: 'abandoned', finalMessage: null, error: null, changes: null, capturedAt: new Date().toISOString() }, 'unknown')) {
-    throw new Error(`job ${id} already has outcome ${loadJob(id).outcome?.kind ?? 'none'}`)
+    const settled = loadJob(id)
+    if (!needsRestore(settled.settings)) throw new Error(`job ${id} already has outcome ${settled.outcome?.kind ?? 'none'}`)
+    await restoreSettings(settled, 'finalAttempt')
+    const { target, settings } = loadJob(id)
+    if (settings?.kind !== 'widened' || needsRestore(settings)) {
+      throw new Error(`thread ${target} job ${id} has unexpected settings ${JSON.stringify(settings)}`)
+    }
+    if (settings.droppedAt !== undefined) {
+      console.log(`Dropped the restore for thread ${target} job ${id} because ${settings.dropReason}.`)
+      console.log(`Set these settings by hand in thread ${target}.`)
+      console.log(JSON.stringify(settings.prior))
+    } else {
+      console.log(`Restored settings for thread ${target} job ${id}.`)
+    }
+    return
   }
   await transportFor(job.transport).abandon(job.target, id)
-  console.log(`Job ${id} abandoned; worktree ${job.worktree} is free. The agent was not stopped.`)
+  try {
+    await restoreSettings(loadJob(id))
+  } finally {
+    console.log(`Job ${id} abandoned; worktree ${job.worktree} is free. The agent was not stopped.`)
+  }
 }
 
 const positiveNumber = (name: string, text: string): number => {
@@ -241,6 +294,14 @@ const targets = async (): Promise<void> => {
   const listing = await listEverything()
   for (const target of listing.targets) console.log(label(target))
   for (const stray of listing.strays) console.log(`${stray.path}  (unreadable: ${stray.reason})`)
+  for (const job of pendingSettings()) {
+    try {
+      await restoreSettings(job, 'targets')
+    } catch (error) {
+      console.error(`claude-errands: ${oneLine(error)}`)
+      process.exitCode = 1
+    }
+  }
   if (listing.failed.length === 0) return
   for (const { check, reason } of listing.failed) console.error(`claude-errands: the ${check} check failed: ${reason}`)
   process.exitCode = 1
@@ -289,7 +350,20 @@ const setupPi = (): void => {
   if (results.some(result => result.kind === 'refused')) process.exitCode = 1
 }
 
+// The settings a job may widen its thread to, from the permission mode Claude's hook recorded for the Bash call running this
+// send; null when that mode is not known. Plan mode throws, before send records anything.
+const claudeAccess = (): DecideAccess | null => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID
+  if (sessionId === undefined) return null
+  const access = readClaudeAccess(sessionId, new Date(), claudeSettingsSources())
+  if (access.kind === 'unknown') return null
+  if (access.mode === 'plan') throw new Error('Claude is in plan mode, so send hands no work to an agent. Leave plan mode, then send again.')
+  return decideAccess(access.mode, { networkAllowed: access.networkAllowed })
+}
+
 const USAGE = 'usage: cli.ts send <brief> [--target <id>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] | targets | nearby <dir> [--quiet] | abandon <jobId> | setup-pi'
+
+const jobIdPattern = /^(?:errand|relay)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 
 const main = async (): Promise<void> => {
   const { positionals, values } = parseArgs({
@@ -301,14 +375,17 @@ const main = async (): Promise<void> => {
   if (command === 'targets' && argument === undefined) return targets()
   if (command === 'setup-pi' && argument === undefined) return setupPi()
   if (argument === undefined) throw new Error(USAGE)
-  if (command === 'send') return send(argument, values.target)
+  if (command === 'send') return send(argument, values.target, claudeAccess)
+  if ((command === 'wait' || command === 'abandon') && !jobIdPattern.test(argument)) {
+    throw new Error(`invalid job id ${JSON.stringify(argument)}. Expected errand-<uuid> or relay-<uuid> with lowercase hexadecimal digits in 8-4-4-4-12 form.`)
+  }
   if (command === 'wait') return wait(argument, positiveNumber('interval', values.interval), positiveNumber('timeout', values.timeout))
   if (command === 'abandon') return abandon(argument)
   if (command === 'nearby') return nearby(argument, values.quiet === true)
   throw new Error(USAGE)
 }
 
-main().catch((error: unknown) => {
+if (import.meta.main) main().catch((error: unknown) => {
   const cause = error instanceof Error && error.cause instanceof Error ? `\ncaused by: ${error.cause.message}` : ''
   console.error(`claude-errands: ${error instanceof Error ? error.message : String(error)}${cause}`)
   process.exit(error instanceof StopError ? error.exitCode : 1)

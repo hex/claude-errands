@@ -4,6 +4,20 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.2
+
+### Added
+- A Codex job runs with Claude's permission mode for that job only. `send` sets how often Codex asks for approval from the mode, turns network on for `auto` and `bypassPermissions` when Claude's own sandbox is off, and prints the change on stderr. The folders Codex may write stay as they are. `wait`, `abandon` and `targets` put back what the job changed, and leave a setting you changed during the job as you set it. A plugin hook records Claude's mode before each Bash command. `send` refuses while Claude is in plan mode. See "Job settings" in `docs/REFERENCE.md`.
+
+### Changed
+- claude-errands needs codex-cli 0.178.0. The protocol check and the e2e harness run on it.
+- `wait` and `abandon` reject a job id that is not in the form `send` prints.
+- `wait` reports how the turn ended. Agents no longer need a `RESULT` line. Claude reads the final answer to tell finished work from a question or a refusal.
+- Claude and the agents now split a task and build their parts in parallel. Each checks its own work. Claude checks that the parts fit and merges them.
+
+### Docs
+- The README says what the footer mod runs, what it reads, and what it sends where.
+
 ## 2026.12.1
 
 ### Changed

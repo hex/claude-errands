@@ -1,12 +1,14 @@
 // ABOUTME: Job records and the per-session remembered target, kept as JSON files under the state directory.
 // ABOUTME: Also checks a brief's workspace before sending and a created worktree after the turn, and finds a worktree's open job.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { setTimeout as pause } from 'node:timers/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { Workspace } from './brief.ts'
 import { branchesAhead, captureBaseline, type Baseline, type ChangeReport } from './changes.ts'
+import type { SettingsChange } from './transport.ts'
 import type { OutcomeKind } from './outcome.ts'
 
 // refused: send gave up before thread/queue/add was called, so the thread never had the job.
@@ -14,6 +16,8 @@ export type Delivery = 'sending' | 'sent' | 'unknown' | 'refused'
 // userIntervened: present when the person typed into a pi or omp session during the job's run.
 // resumedAfterRestart: present when a Codex daemon restart interrupted the job's turn and Codex continued it in another.
 export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | null; error: string | null; changes: ChangeReport | null; capturedAt: string; userIntervened?: true; resumedAfterRestart?: true }
+// Records through 2026.12.1 can also hold the agent's answer classification.
+export type StoredOutcome = Omit<Outcome, 'kind'> & { kind: Outcome['kind'] | 'done' | 'question' | 'declined' | 'unclassified' }
 // message: the exact text the agent is sent. A pi or omp session reads it from this record, never from its socket.
 export type Job = {
   id: string; transport: 'codex' | 'pi' | 'omp'; target: string; message: string; briefPath: string; briefCopy: string
@@ -21,36 +25,97 @@ export type Job = {
   sessionId: string | null; sentAt: string; delivery: Delivery; outcome: Outcome | null
 }
 
+type Widened = Extract<SettingsChange, { kind: 'widened' }>
+type PendingSettings = Widened & { restoredAt: null; pending?: string; droppedAt?: never }
+export type RecordedSettings = Extract<SettingsChange, { kind: 'unchanged' }>
+  | PendingSettings
+  | (Widened & { restoredAt: string; pending?: never; droppedAt?: never })
+  | (Widened & { restoredAt: null; pending?: never; droppedAt: string; dropReason: string })
+
+export const needsRestore = (settings: RecordedSettings | undefined): settings is PendingSettings =>
+  settings?.kind === 'widened' && settings.restoredAt === null && settings.droppedAt === undefined
+
+export type WrittenJob = Job & { settings: RecordedSettings }
+export type StoredJob = Omit<Job, 'outcome'> & { outcome: StoredOutcome | null; settings?: RecordedSettings }
+
 export const stateDir = (): string => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'claude-errands')
 const jobsDir = (): string => join(stateDir(), 'jobs')
 const targetsDir = (): string => join(stateDir(), 'targets')
 
 // Mode 600: a job record holds the message a pi or omp session runs, so only this user may read or replace it.
-// chmod also covers a .partial a crashed write left behind with another mode.
 const writeAtomically = (path: string, text: string): void => {
-  writeFileSync(`${path}.partial`, text, { mode: 0o600 })
-  chmodSync(`${path}.partial`, 0o600)
-  renameSync(`${path}.partial`, path)
+  const temp = `${path}.${process.pid}-${randomUUID()}.partial`
+  writeFileSync(temp, text, { mode: 0o600, flag: 'wx' })
+  try {
+    chmodSync(temp, 0o600)
+    renameSync(temp, path)
+  } catch (error) {
+    rmSync(temp, { force: true })
+    throw error
+  }
 }
 
-export const saveJob = (job: Job): void => {
+const writeRecord = (job: StoredJob): void => {
   mkdirSync(jobsDir(), { recursive: true })
   writeAtomically(join(jobsDir(), `${job.id}.json`), `${JSON.stringify(job, null, 2)}\n`)
 }
 
-export const loadJob = (id: string): Job => {
-  const path = join(jobsDir(), `${id}.json`)
-  if (!existsSync(path)) throw new Error(`no job record ${id} in ${jobsDir()}`)
-  // Job files are written only by saveJob, so their shape is the Job type.
-  return JSON.parse(readFileSync(path, 'utf8')) as Job
+export const saveJob: (job: WrittenJob) => void = writeRecord
+
+const lockWait = new Int32Array(new SharedArrayBuffer(4))
+
+const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undefined): boolean => {
+  const lock = directoryLock('job', id, id, 5)
+  try {
+    for (const delay of lock.acquire()) Atomics.wait(lockWait, 0, 0, delay)
+    const changed = change(loadJob(id))
+    if (!changed) return false
+    writeRecord(changed)
+    return true
+  } finally {
+    lock.release()
+  }
 }
 
-export const openJobFor = (worktree: string): Job | undefined => {
-  if (!existsSync(jobsDir())) return undefined
+export const recordDelivery = (id: string, delivery: 'sent' | 'unknown'): void => {
+  updateJob(id, current => ({ ...current, delivery }))
+}
+
+export const loadJob = (id: string): StoredJob => {
+  const path = join(jobsDir(), `${id}.json`)
+  if (!existsSync(path)) throw new Error(`no job record ${id} in ${jobsDir()}`)
+  // The job store owns these files. StoredJob covers every outcome it can read.
+  const job = JSON.parse(readFileSync(path, 'utf8')) as StoredJob
+  if (job.id !== id) throw new Error(`thread ${job.target} job ${id} has stored id ${JSON.stringify(job.id)}`)
+  return job
+}
+
+type SettingsEdit = (current: RecordedSettings | undefined) => RecordedSettings | undefined
+
+export const recordSettings = (id: string, edit: RecordedSettings | SettingsEdit): void => {
+  updateJob(id, current => {
+    const settings = typeof edit === 'function' ? edit(current.settings) : edit
+    return settings && { ...current, settings }
+  })
+}
+
+const storedJobs = (): StoredJob[] => {
+  if (!existsSync(jobsDir())) return []
   return readdirSync(jobsDir()).filter(name => name.endsWith('.json'))
     .map(name => loadJob(name.slice(0, -'.json'.length)))
-    .find(job => job.worktree === worktree && job.outcome === null)
 }
+
+export const pendingSettings = (target?: string): StoredJob[] =>
+  storedJobs().filter(job => job.transport === 'codex' && (target === undefined || job.target === target)
+    && needsRestore(job.settings))
+
+export const droppedSettings = (target: string) =>
+  storedJobs().flatMap(({ transport, target: thread, id, settings }) =>
+    transport === 'codex' && thread === target && settings?.kind === 'widened' && settings.droppedAt !== undefined
+      ? [{ id, prior: settings.prior, applied: settings.applied }] : [])
+
+export const openJobFor = (worktree: string): StoredJob | undefined =>
+  storedJobs().find(job => job.worktree === worktree && job.outcome === null)
 
 // The repository root at path, resolved through the filesystem; noun names the brief field in errors.
 const repositoryRoot = (noun: string, path: string): string => {
@@ -146,15 +211,74 @@ export const rememberedTarget = (sessionId: string): string | undefined => {
 
 // A job's outcome is written once. Returns false, and leaves the record alone, when one is already stored.
 // A job still marked sending takes deliveryIfSending: a turn that ended proves it arrived, a refusal proves it did not, and an abandon proves neither.
-export const settleJob = (id: string, outcome: Outcome, deliveryIfSending: Delivery): boolean => {
-  const current = loadJob(id)
-  if (current.outcome !== null) return false
-  saveJob({ ...current, delivery: current.delivery === 'sending' ? deliveryIfSending : current.delivery, outcome })
-  return true
-}
+export const settleJob = (id: string, outcome: Outcome, deliveryIfSending: Delivery): boolean =>
+  updateJob(id, current => {
+    if (current.outcome !== null) return undefined
+    return { ...current, delivery: current.delivery === 'sending' ? deliveryIfSending : current.delivery, outcome }
+  })
 
 const locksDir = (): string => join(stateDir(), 'locks')
 const lockPath = (worktree: string): string => join(locksDir(), `${createHash('sha256').update(worktree).digest('hex')}.json`)
+
+// A nonempty directory cannot replace another nonempty directory. Each owner has a unique
+// marker so concurrent recovery can only remove the marker of the process that died.
+const directoryLock = (kind: 'thread' | 'job', key: string, id: string, seconds: number) => {
+  mkdirSync(locksDir(), { recursive: true })
+  const lock = join(locksDir(), `${kind}-${createHash('sha256').update(key).digest('hex')}`)
+  const marker = `${process.pid}-${randomUUID()}`
+  const claim = join(locksDir(), marker)
+  const context = kind === 'thread' ? `thread ${key} job ${id}` : `job ${id}`
+  const name = kind === 'thread' ? 'settings lock' : 'record lock'
+  mkdirSync(claim)
+  let acquired = false
+
+  // Yield the delay so a settings request can wait asynchronously and a record edit synchronously.
+  function* acquire() {
+    const deadline = performance.now() + seconds * 1000
+    writeFileSync(join(claim, marker), id)
+    for (;;) {
+      try {
+        renameSync(claim, lock)
+        acquired = true
+        return
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && (error.code === 'ENOTEMPTY' || error.code === 'EEXIST'))) throw error
+      }
+      const [owner] = readdirSync(lock)
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) throw new Error(`${context} waited ${seconds} seconds for ${name} ${owner}`)
+      if (!owner) continue
+      const pid = Number(owner.split('-')[0])
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`${context} found invalid ${name} ${owner}`)
+      try {
+        process.kill(pid, 0)
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) {
+          throw new Error(`${context} could not check ${name} owner ${owner}. ${error instanceof Error ? error.message : String(error)}`)
+        }
+        rmSync(join(lock, owner), { force: true })
+        continue
+      }
+      yield Math.min(50, remaining)
+    }
+  }
+
+  const release = () => {
+    if (acquired) rmSync(join(lock, marker))
+    else rmSync(claim, { recursive: true, force: true })
+  }
+  return { acquire, release }
+}
+
+export const withSettingsLock = async <T>(target: string, id: string, run: () => Promise<T>): Promise<T> => {
+  const lock = directoryLock('thread', target, id, 30)
+  try {
+    for (const delay of lock.acquire()) await pause(delay)
+    return await run()
+  } finally {
+    lock.release()
+  }
+}
 
 // Reserves a worktree for a job with an exclusive create, so two concurrent sends cannot both take it.
 // Returns the id of the job that holds it, or undefined when the claim succeeded. A holder whose job has an
@@ -232,7 +356,7 @@ export const firstStep = (job: Pick<Job, 'workspace' | 'branch' | 'worktree' | '
 }
 
 // What is wrong with the worktree a create job's agent was to make, checked when the turn ends; empty when nothing is.
-export const createdWorktreeProblems = (job: Job): string[] => {
+export const createdWorktreeProblems = (job: StoredJob): string[] => {
   switch (job.workspace.kind) {
     case 'existing': return []
     case 'create': {

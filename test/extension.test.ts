@@ -153,7 +153,7 @@ const until = async (what: string, condition: () => boolean, limitMs: number): P
 }
 
 // A whole run whose first user message is text, ending with answer.
-const runOf = (h: Host, text: string, answer = 'RESULT: done'): void => {
+const runOf = (h: Host, text: string, answer = 'Did it.'): void => {
   h.emit('agent_start')
   h.emit('message_start', userMessage(text))
   h.emit('message_end', assistant('stop', answer))
@@ -169,9 +169,9 @@ test('a job sent to an idle session is admitted by its message as the first user
   h.emit('agent_start')
   h.emit('message_start', userMessage(job.message))
   assert.deepEqual({ state: record(h, job.id).state, merged: record(h, job.id).merged }, { state: 'running', merged: false })
-  h.emit('message_end', assistant('stop', 'RESULT: done'))
+  h.emit('message_end', assistant('stop', 'Did it.'))
   h.emit('agent_settled')
-  assert.deepEqual(outcome(h, job.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'RESULT: done' })
+  assert.deepEqual(outcome(h, job.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'Did it.' })
 })
 
 test('a job whose message arrives as the second user message of a run started after dispatch is merged, and stays dispatching past 15 s until it lands (omp\'s steer)', { timeout: ADMISSION_MS + 10_000 }, async t => {
@@ -202,7 +202,7 @@ test('a run that started after dispatch and ended without the brief, as when the
   assert.equal(record(h, job.id).state, 'dispatching', 'a run that ends without the brief proves nothing about it')
   assert.deepEqual(h.sent, [job.message], 'the next job waits for the one still dispatching')
   runOf(h, job.message)
-  assert.deepEqual(outcome(h, job.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'RESULT: done' })
+  assert.deepEqual(outcome(h, job.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'Did it.' })
   assert.deepEqual(h.sent, [job.message, next.message], 'the next job was dispatched in the end-of-run event')
   assert.equal(record(h, next.id).state, 'dispatching')
 })
@@ -215,7 +215,7 @@ test('a dispatched job whose run has not started 16 s later, with the host idle,
   await tick(ADMISSION_MS + 1000)
   assert.equal(record(h, job.id).state, 'dispatching')
   runOf(h, job.message)
-  assert.deepEqual(outcome(h, job.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'RESULT: done' })
+  assert.deepEqual(outcome(h, job.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'Did it.' })
 })
 
 test('jobs sent during a run are not started while the host is idle and this extension has not seen the run end (pi awaiting an earlier extension\'s agent_settled)', { timeout: 10_000 }, async t => {
@@ -295,7 +295,7 @@ test('a dispatched job the CLI abandons before its brief appears is dropped, and
   runOf(h, job.message, 'the abandoned brief ran after all')
   assert.equal(record(h, next.id).state, 'dispatching', 'the abandoned brief appearing is not the next job\'s admission')
   runOf(h, next.message)
-  assert.deepEqual(outcome(h, next.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'RESULT: done' })
+  assert.deepEqual(outcome(h, next.id), { state: 'ended', status: 'completed', merged: false, error: null, finalMessage: 'Did it.' })
 })
 
 test('a CLI job record that cannot be read while a dispatched job holds the queue is reported once, and the retry goes on until the abandon shows', { timeout: 20_000 }, async t => {

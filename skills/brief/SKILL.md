@@ -1,6 +1,6 @@
 ---
 name: brief
-description: Use when writing a brief for another coding agent, to send with claude-errands - the required headings, the allow-list, and the rules that keep the agent's work reviewable.
+description: Use when writing a brief to send with claude-errands. The template gives the required headings. The allow-list keeps your changes and the agent's changes apart.
 ---
 
 # Writing a brief
@@ -45,7 +45,7 @@ Base: <commit, branch or tag to start from>
 
 ## Allowed paths
 
-List every path the agent may change, as globs (`src/relay/**`). Keep it disjoint from the paths you edit yourself during the job. When the job ends, claude-errands reports every path the agent changed outside the list.
+The allow-list keeps your changes and the agent's changes apart. List every path the agent may change as a glob (`src/relay/**`). Keep the list disjoint from the paths you edit yourself during the job. When the job ends, claude-errands reports every path the agent changed outside the list.
 
 ## Rules that have worked
 
@@ -55,5 +55,3 @@ List every path the agent may change, as globs (`src/relay/**`). Keep it disjoin
 - Name the paths that are off limits, even though the allow-list implies them.
 - If the brief limits the agent to the test command, name the lint diagnostics it may also run on its own files. Without that, the agent stops to ask.
 - The final message lists commit ids, the test count, and anything that did not fit.
-
-Do not write the `RESULT:` instruction yourself. claude-errands adds it to every job.

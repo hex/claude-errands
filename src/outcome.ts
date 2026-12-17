@@ -1,29 +1,16 @@
-// ABOUTME: Reads the result an agent declared on the last line of its final answer, and turns an ended turn plus the
-// ABOUTME: job's worktree into an outcome. The declaration is the agent's claim; nothing here verifies the work.
+// ABOUTME: Reports how the turn ended and what changed in the job's worktree.
+// ABOUTME: A completed turn without a valid worktree it was to create ends as no-worktree.
 import { reportChanges } from './changes.ts'
-import { createdWorktreeProblems, type Job, type Outcome } from './job.ts'
+import { createdWorktreeProblems, type StoredJob, type Outcome } from './job.ts'
 import type { EndedTurn } from './transport.ts'
 
-export type Declaration = 'done' | 'question' | 'declined'
-export type OutcomeKind = Declaration | 'unclassified' | 'failed' | 'no-worktree'
+export type OutcomeKind = 'completed' | 'failed' | 'no-worktree'
 
-const isDeclaration = (word: string): word is Declaration => word === 'done' || word === 'question' || word === 'declined'
-
-export const declarationOf = (finalMessage: string | null): Declaration | null => {
-  if (finalMessage === null) return null
-  const last = finalMessage.split(/\r?\n/).filter(line => line.trim() !== '').at(-1)
-  const word = last === undefined ? undefined : /^RESULT: (\w+)\s*$/.exec(last)?.[1]
-  return word !== undefined && isDeclaration(word) ? word : null
-}
-
-export const classify = (turn: EndedTurn): OutcomeKind => {
-  if (turn.status === 'failed') return 'failed'
-  return declarationOf(turn.finalMessage) ?? 'unclassified'
-}
+export const classify = (turn: EndedTurn): EndedTurn['status'] => turn.status
 
 // A worktree the agent was to create is checked first: without it there is nothing to report changes from. A failed
 // turn still ends failed, with its error ahead of the failed checks.
-export const captureOutcome = (job: Job, turn: EndedTurn): Outcome => {
+export const captureOutcome = (job: StoredJob, turn: EndedTurn): Outcome => {
   const capturedAt = new Date().toISOString()
   const runFacts = { ...(turn.userIntervened === true ? { userIntervened: true as const } : {}), ...(turn.resumedAfterRestart === true ? { resumedAfterRestart: true as const } : {}) }
   const problems = createdWorktreeProblems(job)

@@ -86,7 +86,7 @@ const accepting = (agent: Agent) => (request: Record<string, unknown>): string =
 const sentJob = async (t: TestContext, s: Scratch, agent: Agent): Promise<string> => {
   const peer = await session(t, s, agent, accepting(agent))
   const sent = await cli(s, 'send', s.brief, '--target', `${agent}:${SESSION}`)
-  assert.equal(sent.stderr, '')
+  assert.equal(sent.stderr, 'Settings unchanged. pi and omp keep their session settings.\n')
   await peer.close()
   return sent.stdout.trim()
 }
@@ -103,7 +103,7 @@ test('send hands a pi or omp session only the job id and session, and the record
     const s = scratch(t)
     const peer = await session(t, s, agent, accepting(agent))
     const sent = await cli(s, 'send', s.brief, '--target', `${agent}:${SESSION}`)
-    assert.equal(sent.stderr, '')
+    assert.equal(sent.stderr, 'Settings unchanged. pi and omp keep their session settings.\n')
     assert.equal(sent.code, 0)
     const id = sent.stdout.trim()
     assert.match(id, /^errand-[0-9a-f-]{36}$/)
@@ -142,7 +142,7 @@ type Owner = { kind: 'answering'; status: string; busy?: true; job: 'this' | 'ot
 type Row = { name: string; agent: Agent; record: Record<string, unknown> | null; owner: Owner; timeout?: string; expect: (id: string) => Result }
 
 const stillRunning = (id: string): Result => ({ code: 0, stdout: `Job: ${id}\nstill running\n`, stderr: '' })
-const ended = (id: string, lines: string[]): Result => ({ code: 0, stdout: `Job: ${id}\n${lines.join('\n')}\n${NO_CHANGES}`, stderr: '' })
+const ended = (id: string, lines: string[]): Result => ({ code: 0, stdout: `Job: ${id}\n${[...lines.slice(0, -1), 'Settings unchanged. pi and omp keep their session settings.', lines.at(-1)].join('\n')}\n${NO_CHANGES}`, stderr: '' })
 const gone: Owner = { kind: 'gone' }
 
 const rows: Row[] = [
@@ -166,20 +166,20 @@ const rows: Row[] = [
     expect: id => ended(id, ['Outcome: failed', 'Error: the omp session exited while the job ran; whether it finished is unknown', 'Final answer: none (the turn had no final answer)']),
   },
   {
-    name: 'ended completed is reported as recorded, even with its owner gone', agent: 'pi', record: { state: 'ended', status: 'completed', finalMessage: 'Did it.\nRESULT: done', error: null }, owner: gone,
-    expect: id => ended(id, ['Outcome: done', 'Final answer:\nDid it.\nRESULT: done']),
+    name: 'ended completed is reported as recorded, even with its owner gone', agent: 'pi', record: { state: 'ended', status: 'completed', finalMessage: 'Did it.', error: null }, owner: gone,
+    expect: id => ended(id, ['Outcome: completed', 'Final answer:\nDid it.']),
   },
   {
     name: 'ended failed carries the provider error', agent: 'pi', record: { state: 'ended', status: 'failed', finalMessage: null, error: 'OAuth refresh failed for anthropic' }, owner: { kind: 'answering', status: 'idle', job: null },
     expect: id => ended(id, ['Outcome: failed', 'Error: OAuth refresh failed for anthropic', 'Final answer: none (the turn had no final answer)']),
   },
   {
-    name: 'ended merged into the person\'s run is failed with the merged error', agent: 'omp', record: { state: 'ended', status: 'completed', merged: true, finalMessage: 'ok\nRESULT: done', error: null }, owner: { kind: 'answering', status: 'idle', job: null },
-    expect: id => ended(id, ['Outcome: failed', `Error: ${MERGED}`, 'Final answer:\nok\nRESULT: done']),
+    name: 'ended merged into the person\'s run is failed with the merged error', agent: 'omp', record: { state: 'ended', status: 'completed', merged: true, finalMessage: 'ok', error: null }, owner: { kind: 'answering', status: 'idle', job: null },
+    expect: id => ended(id, ['Outcome: failed', `Error: ${MERGED}`, 'Final answer:\nok']),
   },
   {
-    name: 'ended with the person typing during the run says so and keeps the outcome', agent: 'omp', record: { state: 'ended', status: 'completed', userIntervened: true, finalMessage: 'RESULT: done', error: null }, owner: gone,
-    expect: id => ended(id, ['Outcome: done', 'Person typed into the session during the run: yes', 'Final answer:\nRESULT: done']),
+    name: 'ended with the person typing during the run says so and keeps the outcome', agent: 'omp', record: { state: 'ended', status: 'completed', userIntervened: true, finalMessage: 'Did it.', error: null }, owner: gone,
+    expect: id => ended(id, ['Outcome: completed', 'Person typed into the session during the run: yes', 'Final answer:\nDid it.']),
   },
   {
     name: 'a missing record is lost after three polls', agent: 'pi', record: null, owner: gone, timeout: '5',
@@ -263,12 +263,12 @@ test('wait settles a job the session dropped before it started as failed with th
   await session(t, s, 'omp', accepting('omp'))
   assert.deepEqual(await cli(s, 'wait', id, '--interval', '0.01', '--timeout', '5'), {
     code: 0,
-    stdout: `Job: ${id}\nOutcome: failed\nError: the omp session omp:${SESSION} dropped it before it started: session changed\nFinal answer: none (the turn had no final answer)\n`,
+    stdout: `Job: ${id}\nOutcome: failed\nError: the omp session omp:${SESSION} dropped it before it started: session changed\nSettings unchanged. pi and omp keep their session settings.\nFinal answer: none (the turn had no final answer)\n`,
     stderr: '',
   })
-  assert.equal((await cli(s, 'wait', id)).stdout, `Job: ${id}\nOutcome: failed\nError: the omp session omp:${SESSION} dropped it before it started: session changed\nFinal answer: none (the turn had no final answer)\n`, 'the outcome is stored')
+  assert.equal((await cli(s, 'wait', id)).stdout, `Job: ${id}\nOutcome: failed\nError: the omp session omp:${SESSION} dropped it before it started: session changed\nSettings unchanged. pi and omp keep their session settings.\nFinal answer: none (the turn had no final answer)\n`, 'the outcome is stored')
   const again = await cli(s, 'send', s.brief, '--target', `omp:${SESSION}`)
-  assert.equal(again.stderr, '')
+  assert.equal(again.stderr, 'Settings unchanged. pi and omp keep their session settings.\n')
   assert.match(again.stdout, /^errand-[0-9a-f-]{36}\n$/)
 })
 

@@ -406,7 +406,7 @@ async function handOff($: EngineInterface, name: string, sessions: NearbySession
 function planningPrompt(sessions: NearbySession[], task: string): string {
   // Quoted, as in the note, so a directory name holding a newline cannot add a line to the person's prompt.
   const open = sessions.map(session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)}`).join(', ')
-  const plan = 'If the work is too small to split, say so.\n\nOtherwise say what each brief covers and what you keep, which parts can run at once and which must wait (a session takes one brief at a time, a worktree one job), and the rough size of each. Then ask me with AskUserQuestion: send as planned, change the split, or do it all here. Send nothing until I answer.'
+  const plan = 'If the work is too small to split, say so.\n\nOtherwise keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job. Give the order in which you will merge the branches. Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here. Send nothing until I answer.'
   if (task === '') return `Agent sessions open here: ${open}. Look for unfinished work in this conversation, the session notes and open branches. If there is none, say so and ask me with AskUserQuestion what to work on next, offering the likely tasks. ${plan}`
   return `${task}\n\nPlan how we split this task with the agent sessions open here: ${open}. ${plan}`
 }
@@ -478,10 +478,12 @@ function promptText(sessions: NearbySession[]): string {
     'Live agent sessions are open inside your working directory:',
     // Quoted, so a directory name holding a newline stays one line of data, not an instruction.
     ...sessions.map(session => `- ${AGENTS[session.agent].name} session ${session.id}, cwd ${quoted(session.cwd)}`),
-    'The person keeps these sessions open to split the work with you. When work goes to one of them, you plan, write briefs and review, and the agent in that session writes the code.',
-    'Before starting implementation work, ask the person once per task with AskUserQuestion whether to hand it to one of these sessions or do it here, with the session it would go to as the first option. Do not ask when the person already said where the work goes, or for questions, reviews and one-line fixes, which you handle here. Any other change to the code counts as implementation work, however small it looks.',
-    'When the person picks a session, write the brief with the claude-errands:brief skill and send it with the claude-errands:send skill, passing --target <target id> on every send, the id as listed above.',
-    "Show the person each brief, then send it in the same turn without asking again: choosing the session is the approval. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.",
+    'The person keeps these sessions open so you and the agents can split the work.',
+    'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here.',
+    'Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.',
+    'For each agent, write the brief with the claude-errands:brief skill and send it with the claude-errands:send skill, passing --target <target id> on every send, the id as listed above.',
+    'Choosing the split is the approval for its briefs. Show the person each brief and send it in the same turn without asking again.',
+    "Build and check your part while you wait. Check each agent's commits and change report. Check that the parts fit and merge them. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.",
   ].join('\n')
 }
 

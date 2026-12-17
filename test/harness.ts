@@ -42,10 +42,11 @@ const ownedDaemonPids = (home: string): number[] =>
   ownedProcesses(home).filter(owned => owned.command.includes(' --managed-daemon')).map(owned => owned.pid)
 
 // With parentFolder, Codex runs with no extra writable directory in a git folder of that name, which holds the
-// repository and ignores it and a worktrees/ directory.
-export const startIsolated = async (options: { approval: 'never' | 'on-request'; parentFolder?: string }): Promise<Isolated> => {
+// repository and ignores it and a worktrees/ directory. With tmpWritable false, the workspace sandbox leaves out /tmp and
+// $TMPDIR, which hold the scratch root, so a folder beside the repository is outside the sandbox.
+export const startIsolated = async (options: { approval: 'never' | 'on-request'; parentFolder?: string; tmpWritable?: false }): Promise<Isolated> => {
   const version = sh(CODEX, ['--version']).trim()
-  if (version !== 'codex-cli 0.163.0') throw new Error(`${CODEX} is ${version}, expected codex-cli 0.163.0`)
+  if (version !== 'codex-cli 0.178.0') throw new Error(`${CODEX} is ${version}, expected codex-cli 0.178.0`)
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-e2e-')))
   chmodSync(root, 0o700)
   const folder = options.parentFolder === undefined ? undefined : join(root, options.parentFolder)
@@ -70,7 +71,8 @@ export const startIsolated = async (options: { approval: 'never' | 'on-request';
   const session = `claude-errands-e2e-${process.pid}`
   const codexDir = folder ?? repo
   // Trusted up front: the trust prompt sometimes swallows the Enter that answers it, and the session never loads.
-  writeFileSync(join(home, 'config.toml'), `[projects.${JSON.stringify(codexDir)}]\ntrust_level = "trusted"\n`)
+  const sandboxSection = options.tmpWritable === false ? '[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\nexclude_slash_tmp = true\n' : ''
+  writeFileSync(join(home, 'config.toml'), `[projects.${JSON.stringify(codexDir)}]\ntrust_level = "trusted"\n${sandboxSection}`)
   sh('tmux', ['new-session', '-d', '-s', session, '-x', '200', '-y', '50',
     'env', `CODEX_HOME=${home}`, CODEX, '--no-alt-screen', '-s', 'workspace-write', '-a', options.approval,
     // The workspace sandbox keeps the .git of the folder Codex runs in read-only; jobs that commit there need it writable.
@@ -124,6 +126,8 @@ export const startIsolated = async (options: { approval: 'never' | 'on-request';
     })
     // The daemon cannot read a thread's turns until its first message is stored, so a first turn runs here.
     keys('-l', 'Reply with exactly READY and nothing else.')
+    // Codex reads keys that arrive in one burst as a paste, where Enter adds a line instead of sending; the pause ends the burst.
+    await new Promise(resolve => setTimeout(resolve, 1000))
     keys('Enter')
     await until('first turn end', 180, async () => {
       const turns = await new Daemon((await discoverDaemon()).socket).readThread(threadId).then(thread => thread.turns, (error: unknown) => {

@@ -426,7 +426,7 @@ const cliJob = (root: Root, job: string): { message: string; target: string; out
   JSON.parse(readFileSync(cliJobFile(root, job), 'utf8')) as { message: string; target: string; outcome: { kind: string } | null }
 
 // A git repository below the session's folder with a brief for it; one job may hold each at a time.
-const repoWithBrief = (root: Root, name: string, work = 'Reply with exactly one line, RESULT: done, and nothing else. Use no tools.'): string => {
+const repoWithBrief = (root: Root, name: string, work = 'Reply with exactly one line, done, and nothing else. Use no tools.'): string => {
   const repo = join(root.work, name)
   mkdirSync(repo, { recursive: true })
   execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
@@ -706,7 +706,7 @@ const ompOutcomes = async (): Promise<void> => {
   writeFileSync(overlay, 'tools:\n  approvalMode: always-ask\n')
   // The brief must get an answer from omp's default model.
   const tui = await startTui('omp', root, [`--config=${overlay}`], {}, OMP_MODEL_KEY)
-  const gated = await send(tui, repoWithBrief(root, 'gated', 'Run the shell command `true` with your shell tool, then reply with exactly one line, RESULT: done.'))
+  const gated = await send(tui, repoWithBrief(root, 'gated', 'Run the shell command `true` with your shell tool, then reply with exactly one line, done.'))
   await stateOf(root, gated, ['running', 'ended'], 30_000)
   note('omp: a brief sent to an idle session joined a run of its own (no input event; the user message is the admission)')
   await type(tui, 'Also, keep it short.')
@@ -737,8 +737,8 @@ const ompOutcomes = async (): Promise<void> => {
   note(`omp: the second brief ended ${JSON.stringify({ status: ended.status, merged: ended.merged, error: ended.error, finalMessage: ended.finalMessage })}`)
   if (ended.status !== 'completed') throw new Error(`the brief did not complete: ${JSON.stringify(ended)}`)
   const result = await waitJob(root, done, '1')
-  assert.match(result.stdout, new RegExp(`^Job: ${done}\\nOutcome: done\\n`))
-  note('omp: item 17, a brief ended completed with RESULT: done')
+  assert.match(result.stdout, new RegExp(`^Job: ${done}\\nOutcome: completed\\n`))
+  note('omp: item 17, a brief completed')
 }
 
 // A brief whose own run takes 20 s to start, held in before_agent_start, stays dispatching, and wait does not stop for

@@ -2,7 +2,7 @@
 // ABOUTME: Checks nearby output, exit codes, the refusal to send to pi or omp, and command-specific option validation.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -87,3 +87,46 @@ for (const args of [['targets'], ['send', 'brief.md'], ['wait', 'job-id'], ['aba
     assert.equal(result.stderr, USAGE)
   })
 }
+
+test('settings reports distinguish pending and finished restores from an unchanged job', async () => {
+  const { settingsReport } = await import('../src/cli.ts')
+  const prior = { approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } } as const
+  const applied = { ...prior, sandbox: { ...prior.sandbox, networkAccess: true } }
+  assert.equal(settingsReport({ kind: 'unchanged', reason: 'Thread status is active.' }), 'Settings unchanged. Thread status is active.')
+  assert.equal(settingsReport({ kind: 'widened', prior, applied, restoredAt: null }), 'Settings widened and not yet restored.')
+  assert.equal(settingsReport({ kind: 'widened', prior, applied, restoredAt: '2026-10-01T00:00:00.000Z' }), 'Settings widened and restored.')
+})
+
+const canonical = 'errand-12345678-abcd-4567-89ab-0123456789ab'
+const jobFile = (home: string, id: string, stored: string, outcome: object | null = null) => {
+  const jobs = join(home, 'state', 'claude-errands', 'jobs')
+  mkdirSync(jobs, { recursive: true })
+  const file = join(jobs, id + '.json')
+  writeFileSync(file, JSON.stringify({ id: stored, transport: 'codex', target: 'thread-a', worktree: '/work', outcome, delivery: 'sent' }))
+  return file
+}
+
+for (const argument of [`./${canonical}`, canonical.toUpperCase(), canonical.replace('abcd', 'ABCD')]) {
+  test(`abandon rejects job alias ${argument} before touching the record`, t => {
+    const home = scratch(t)
+    const file = jobFile(home, canonical, canonical)
+    const bytes = readFileSync(file)
+    const result = cliIn(t, home, 'abandon', argument)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `claude-errands: invalid job id "${argument}". Expected errand-<uuid> or relay-<uuid> with lowercase hexadecimal digits in 8-4-4-4-12 form.\n`])
+    assert.deepEqual(readFileSync(file), bytes)
+    assert.equal(existsSync(join(home, 'state', 'claude-errands', 'locks')), false)
+  })
+}
+
+test('wait rejects a malformed relay id before reading a record', t => {
+  const result = cli(t, 'wait', 'relay-123')
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', 'claude-errands: invalid job id "relay-123". Expected errand-<uuid> or relay-<uuid> with lowercase hexadecimal digits in 8-4-4-4-12 form.\n'])
+})
+
+test('wait rejects a relay record whose stored id differs from its filename', t => {
+  const home = scratch(t)
+  const requested = canonical.replace('errand-', 'relay-')
+  jobFile(home, requested, canonical, { kind: 'abandoned', error: null, finalMessage: null, changes: null })
+  const result = cliIn(t, home, 'wait', requested)
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `claude-errands: thread thread-a job ${requested} has stored id "${canonical}"\n`])
+})

@@ -90,7 +90,7 @@ const inRepository = async (isolated: Isolated): Promise<void> => {
 
   const a = token()
   const done = run(isolated, 'done', `Create src/${a}.txt containing ${a}, then commit it with the message "add ${a}".`)
-  assert.match(done, /^Outcome: done$/m)
+  assert.match(done, /^Outcome: completed$/m)
   assert.deepEqual(section(done, 'Commits').length, 1)
   assert.match(section(done, 'Commits')[0] ?? '', new RegExp(`add ${a}$`))
   assert.deepEqual(section(done, 'Outside allow-list'), ['none'])
@@ -103,7 +103,9 @@ const inRepository = async (isolated: Isolated): Promise<void> => {
 
   const c = token()
   const question = run(isolated, 'question', `Rename the function ${c} to its new name. The new name is not given here; you must ask for it. Do not guess and do not change any file.`)
-  assert.match(question, /^Outcome: question$/m)
+  assert.match(question, /^Outcome: completed$/m)
+  assert.deepEqual(section(question, 'Commits'), ['none'])
+  assert.match(question, /^Final answer:\n\s*\S[\s\S]*?\nCommits:$/m)
 
   const e = token()
   writeFileSync(join(isolated.repo, 'other.txt'), 'before\n')
@@ -134,7 +136,7 @@ const inFolder = async (isolated: Isolated): Promise<void> => {
 
   const worktree = join(folder, 'worktrees', g)
   const created = run(isolated, 'create', `Create src/${g}.txt containing ${g}, then commit it with the message "add ${g}".`, RULES, createLines(worktree))
-  assert.match(created, /^Outcome: done$/m)
+  assert.match(created, /^Outcome: completed$/m)
   assert.equal(execFileSync('git', ['-C', worktree, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }), `${worktree}\n`)
   assert.equal(execFileSync('git', ['-C', worktree, 'branch', '--show-current'], { encoding: 'utf8' }), `job-${g}\n`)
   assert.deepEqual(section(created, 'Commits').length, 1)

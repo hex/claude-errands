@@ -1,5 +1,5 @@
-// ABOUTME: Tests for reading the agent's declared result from its final answer, for turning
-// ABOUTME: an ended turn into an outcome kind, and for capturing a create job's outcome against real git.
+// ABOUTME: Tests how turn status determines the outcome and how a job that creates
+// ABOUTME: its own worktree reports changes against real git.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
@@ -7,26 +7,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Job } from '../src/job.ts'
-import { captureOutcome, classify, declarationOf } from '../src/outcome.ts'
+import { captureOutcome, classify } from '../src/outcome.ts'
 
-test('done on the last line', () => assert.equal(declarationOf('All good.\nRESULT: done'), 'done'))
-test('question on the last line', () => assert.equal(declarationOf('Which file?\nRESULT: question'), 'question'))
-test('declined on the last line', () => assert.equal(declarationOf('Spec says otherwise.\nRESULT: declined'), 'declined'))
-test('trailing blank lines are ignored', () => assert.equal(declarationOf('RESULT: done\n\n  \n'), 'done'))
-test('a result line that is not last does not count', () => assert.equal(declarationOf('RESULT: done\nAlso I pushed.'), null))
-test('a result line in backticks does not count', () => assert.equal(declarationOf('`RESULT: done`'), null))
-test('an unknown result word does not count', () => assert.equal(declarationOf('RESULT: finished'), null))
-test('lower case does not count', () => assert.equal(declarationOf('result: done'), null))
-test('an indented result line does not count', () => assert.equal(declarationOf('  RESULT: done'), null))
-test('no final answer has no declaration', () => assert.equal(declarationOf(null), null))
-test('a completed turn takes its declaration', () => {
-  assert.equal(classify({ kind: 'ended', status: 'completed', finalMessage: 'All good.\nRESULT: done', error: null }), 'done')
+test('a completed turn stays completed when the agent asks a question', () => {
+  assert.equal(classify({ kind: 'ended', status: 'completed', finalMessage: 'Which file?', error: null }), 'completed')
 })
-test('a completed turn without a final answer is unclassified', () => {
-  assert.equal(classify({ kind: 'ended', status: 'completed', finalMessage: null, error: null }), 'unclassified')
+test('a completed turn without a final answer stays completed', () => {
+  assert.equal(classify({ kind: 'ended', status: 'completed', finalMessage: null, error: null }), 'completed')
 })
-test('a failed turn is failed whatever it declared', () => {
-  assert.equal(classify({ kind: 'ended', status: 'failed', finalMessage: 'RESULT: done', error: '{"message":"boom"}' }), 'failed')
+test('a failed turn stays failed even if the answer says the work is done', () => {
+  assert.equal(classify({ kind: 'ended', status: 'failed', finalMessage: 'Did it.', error: '{"message":"boom"}' }), 'failed')
 })
 
 const temp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-outcome-')))
@@ -42,11 +32,11 @@ const createJob = (): Job => {
     allowedPaths: ['src/**'], sessionId: null, sentAt: '2026-10-19T00:00:00.000Z', delivery: 'sent', outcome: null,
   }
 }
-const declaredDone = { kind: 'ended', status: 'completed', finalMessage: 'Made it.\nRESULT: done', error: null } as const
+const completedTurn = { kind: 'ended', status: 'completed', finalMessage: 'Made it.', error: null } as const
 test('a create job whose worktree was never made ends no-worktree, with no change report', () => {
   const job = createJob()
-  const { capturedAt: _, ...outcome } = captureOutcome(job, declaredDone)
-  assert.deepEqual(outcome, { kind: 'no-worktree', finalMessage: 'Made it.\nRESULT: done', error: `worktree ${job.worktree} does not exist`, changes: null })
+  const { capturedAt: _, ...outcome } = captureOutcome(job, completedTurn)
+  assert.deepEqual(outcome, { kind: 'no-worktree', finalMessage: 'Made it.', error: `worktree ${job.worktree} does not exist`, changes: null })
 })
 test('a create job whose turn failed without making the worktree ends failed, with the turn error and the missing worktree', () => {
   const job = createJob()
@@ -65,7 +55,7 @@ test('a create job whose worktree is in place is classified and its changes repo
   writeFileSync(join(job.worktree, 'notes.txt'), 'outside\n')
   git(job.worktree, 'add', '-A')
   git(job.worktree, 'commit', '-q', '-m', 'add notes')
-  const { capturedAt: _, changes, ...outcome } = captureOutcome(job, declaredDone)
-  assert.deepEqual(outcome, { kind: 'done', finalMessage: 'Made it.\nRESULT: done', error: null })
+  const { capturedAt: _, changes, ...outcome } = captureOutcome(job, completedTurn)
+  assert.deepEqual(outcome, { kind: 'completed', finalMessage: 'Made it.', error: null })
   assert.deepEqual([changes?.commits.map(commit => commit.split(' ').slice(1).join(' ')), changes?.outsideAllowList], [['add notes'], ['notes.txt']])
 })

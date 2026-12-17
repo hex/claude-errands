@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="100%" role="img" aria-label="A terminal split in two: in Claude Code on the left, the Work with Codex button submits a draft, Claude shows a split plan and asks the person with AskUserQuestion before writing and sending the brief; Codex on the right creates the job's worktree beside the repository, edits, tests, commits and ends with RESULT: done; Claude then wakes to the outcome, one commit and nothing outside the allow-list">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="100%" role="img" aria-label="A terminal split in two: in Claude Code on the left, the Work with Codex button submits a draft, Claude shows a split plan and asks the person with AskUserQuestion before writing and sending the brief; Codex on the right creates the job's worktree beside the repository, edits, tests and commits. Claude wakes to the outcome, one commit and nothing outside the allow-list">
 <title>claude-errands</title>
 <defs>
 <filter id="drop" x="-6%" y="-14%" width="112%" height="140%">
@@ -64,18 +64,17 @@
 <text x="36" y="82" xml:space="preserve"><tspan fill="#8ec07c">⏺ </tspan><tspan fill="#e5e5ea" font-weight="700">Bash</tspan><tspan fill="#e5e5ea">(node …/src/cli.ts wait</tspan></text>
 <text x="36" y="104" xml:space="preserve"><tspan fill="#8e8e93">  </tspan><tspan fill="#e5e5ea">errand-3f9c2a71-8d4e-4b6a-9e15-7c0d2b84a6f3)</tspan></text>
 <text x="36" y="126" xml:space="preserve"><tspan fill="#8e8e93">  ⎿  </tspan><tspan fill="#e5e5ea">Job: errand-3f9c2a71-8d4e-4b6a-9e15-7c0d2b84a6f3</tspan></text>
-<text x="36" y="148" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Outcome: done</tspan></text>
+<text x="36" y="148" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Outcome: completed</tspan></text>
 <text x="36" y="170" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Final answer:</tspan></text>
 <text x="36" y="192" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">ps and lsof time out after 5 s; npm test passes.</tspan></text>
-<text x="36" y="214" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">RESULT: done</tspan></text>
-<text x="36" y="236" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Commits:</tspan></text>
-<text x="36" y="258" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">  9c41e07 Time out ps and lsof after 5 s</tspan></text>
-<text x="36" y="280" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Outside allow-list:</tspan></text>
-<text x="36" y="302" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">  none</tspan></text>
-<text x="36" y="324" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Modified before this job:</tspan></text>
-<text x="36" y="346" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">  none</tspan></text>
-<text x="36" y="368" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Uncommitted changes: no</tspan></text>
-<text x="36" y="412" xml:space="preserve"><tspan fill="#e5e5ea">⏺ </tspan><tspan fill="#e5e5ea">Codex is done: one commit, nothing outside the list.</tspan></text>
+<text x="36" y="214" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Commits:</tspan></text>
+<text x="36" y="236" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">  9c41e07 Time out ps and lsof after 5 s</tspan></text>
+<text x="36" y="258" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Outside allow-list:</tspan></text>
+<text x="36" y="280" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">  none</tspan></text>
+<text x="36" y="302" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Modified before this job:</tspan></text>
+<text x="36" y="324" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">  none</tspan></text>
+<text x="36" y="346" xml:space="preserve"><tspan fill="#8e8e93">     </tspan><tspan fill="#e5e5ea">Uncommitted changes: no</tspan></text>
+<text x="36" y="390" xml:space="preserve"><tspan fill="#e5e5ea">⏺ </tspan><tspan fill="#e5e5ea">Codex is done: one commit, nothing outside the list.</tspan></text>
 </g>
 <g opacity="1"><animate attributeName="opacity" dur="15s" repeatCount="indefinite" values="1;1;0;0;1;1" keyTimes="0.0000;0.4733;0.4833;0.7067;0.7167;1.0000"/>
 <text x="584" y="724" text-anchor="end" xml:space="preserve"><tspan fill="#10A37F" font-weight="700">Codex</tspan><tspan fill="#e5e5ea"> 01a1b2c3</tspan><tspan fill="#8e8e93"> (.) idle</tspan><tspan fill="#e5e5ea">  </tspan><tspan fill="#10A37F">↗ Work with Codex</tspan></text>
@@ -101,7 +100,7 @@
 <path d="M0,0 L0,19 L4.6,14.6 L7.6,21.2 L10.6,19.9 L7.7,13.4 L13.7,13Z" transform="translate(544.0,725)" fill="#1c1c1e" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>
 </g>
 <rect x="612" y="64" width="261.9" height="60" rx="6" fill="none" stroke="#26262a" stroke-width="1.5"/>
-<text x="620" y="88" xml:space="preserve"><tspan fill="#8e8e93">&gt;_ </tspan><tspan fill="#e5e5ea" font-weight="700">OpenAI Codex</tspan><tspan fill="#8e8e93"> (v0.163.0)</tspan></text>
+<text x="620" y="88" xml:space="preserve"><tspan fill="#8e8e93">&gt;_ </tspan><tspan fill="#e5e5ea" font-weight="700">OpenAI Codex</tspan><tspan fill="#8e8e93"> (v0.178.0)</tspan></text>
 <text x="620" y="112" xml:space="preserve"><tspan fill="#8e8e93">directory: </tspan><tspan fill="#e5e5ea">~/work/probe</tspan></text>
 <g opacity="0"><animate attributeName="opacity" dur="15s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0.0000;0.4533;0.4633;0.9733;0.9833;1.0000"/>
 <rect x="601" y="138" width="583" height="94" fill="#202024"/>
@@ -135,7 +134,6 @@
 <text x="620" y="572" xml:space="preserve"><tspan fill="#8e8e93">─ Worked for 1m 12s </tspan></text>
 <line x1="800.6" y1="567" x2="1172" y2="567" stroke="#8e8e93" opacity="0.5"/>
 <text x="620" y="594" xml:space="preserve"><tspan fill="#e5e5ea">• </tspan><tspan fill="#e5e5ea">ps and lsof time out after 5 s; npm test passes.</tspan></text>
-<text x="620" y="616" xml:space="preserve"><tspan fill="#e5e5ea" font-weight="700">  RESULT: done</tspan></text>
 </g>
 <g opacity="0"><animate attributeName="opacity" dur="15s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0.0000;0.4733;0.4833;0.7067;0.7167;1.0000"/>
 <text x="620" y="664" xml:space="preserve"><tspan fill="#10A37F">• </tspan><tspan fill="#e5e5ea" font-weight="700">Working </tspan><tspan fill="#8e8e93">(1m 12s • esc to interrupt)</tspan></text>

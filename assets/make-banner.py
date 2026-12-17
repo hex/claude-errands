@@ -130,7 +130,7 @@ A(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="100%" r
   f'aria-label="A terminal split in two: in Claude Code on the left, the Work with Codex button submits a draft, '
   f'Claude shows a split plan and asks the person with AskUserQuestion before writing and sending the brief; '
   f'Codex on the right creates the job\'s worktree beside the '
-  f'repository, edits, tests, commits and ends with RESULT: done; Claude then wakes to the outcome, one commit '
+  f'repository, edits, tests and commits. Claude wakes to the outcome, one commit '
   f'and nothing outside the allow-list">')
 A('<title>claude-errands</title>')
 A(f'''<defs>
@@ -241,12 +241,12 @@ A('</g>')
 # Beat 6: the transcript has scrolled, and the wait prints what render() prints.
 group((SCROLLED + FADE, LOOP_END))
 wait_lines(0)
-outcome = [f"Job: {JOB}", "Outcome: done", "Final answer:", FINAL, "RESULT: done",
+outcome = [f"Job: {JOB}", "Outcome: completed", "Final answer:", FINAL,
            "Commits:", f"  9c41e07 {SUBJECT}", "Outside allow-list:", "  none",
            "Modified before this job:", "  none", "Uncommitted changes: no"]
 for n, line in enumerate(outcome):
     term(lx, row(2 + n), [(HANG if n == 0 else UNDER, DIM), (line, FG)])
-term(lx, row(15), [(DOT, FG), ("Codex is done: one commit, nothing outside the list.", FG)])
+term(lx, row(14), [(DOT, FG), ("Codex is done: one commit, nothing outside the list.", FG)])
 A('</g>')
 
 # The prompt footer places the Codex status and button below the mode row.
@@ -293,7 +293,7 @@ A('</g>')
 # ------------------------------------------------------------- Codex, right
 rx = RIGHT + INSET
 head_top = WY + BAR + 12
-HEADER = [(">_ ", DIM), ("OpenAI Codex", FG, 700), (" (v0.163.0)", DIM)]
+HEADER = [(">_ ", DIM), ("OpenAI Codex", FG, 700), (" (v0.178.0)", DIM)]
 header_w = (sum(len(span[0]) for span in HEADER) + 3) * CHAR_W
 A(f'<rect x="{RIGHT + MARGIN}" y="{head_top}" width="{header_w:.1f}" height="60" rx="6" fill="none" '
   f'stroke="{EDGE}" stroke-width="1.5"/>')
@@ -357,7 +357,6 @@ term(rx, rrow(19), [(WORKED, DIM)])
 A(f'<line x1="{rx + len(WORKED) * CHAR_W:.1f}" y1="{rrow(19) - 5}" x2="{RIGHT + PANE_W - MARGIN}" '
   f'y2="{rrow(19) - 5}" stroke="{DIM}" opacity="0.5"/>')
 term(rx, rrow(20), [("• ", FG), (FINAL, FG)])
-term(rx, rrow(21), [("  RESULT: done", FG, 700)])
 A('</g>')
 
 # Codex's own prompt, and its working line while the turn runs.

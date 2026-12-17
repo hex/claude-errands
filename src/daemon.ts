@@ -3,7 +3,8 @@
 import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import type { ApprovalPolicy, JobSettings, SandboxPolicy, ThreadSettings } from './access.ts'
 import WebSocket from '#ws'
 
 const run = promisify(execFile)
@@ -113,6 +114,87 @@ export class DaemonCallError extends Error {
   }
 }
 
+type SettingsRead = { kind: 'known'; settings: ThreadSettings } | { kind: 'unrecognised'; reason: string }
+
+class UnrecognisedSetting extends Error {}
+
+const parseSettings = (result: unknown, thread: string, job: string): SettingsRead => {
+  const invalid = (field: string, value: unknown): never => {
+    throw new Error(`thread ${thread} job ${job} received invalid ${field} ${JSON.stringify(value)}`)
+  }
+  const unknownValue = (field: string, value: string): never => {
+    throw new UnrecognisedSetting(`unrecognised ${field} ${JSON.stringify(value)}`)
+  }
+  const object = (field: string, value: unknown) => isRecord(value) ? value : invalid(field, value)
+  const keys = (field: string, value: Record<string, unknown>, allowed: string[]) => {
+    for (const key of Object.keys(value)) if (!allowed.includes(key)) unknownValue(`${field} key`, key)
+  }
+  const bool = (field: string, value: unknown) => typeof value === 'boolean' ? value : invalid(field, value)
+  const string = (field: string, value: unknown) => typeof value === 'string' ? value : invalid(field, value)
+  const sandbox = (value: unknown): SandboxPolicy => {
+    const policy = object('sandbox', value)
+    const type = string('sandbox.type', policy.type)
+    switch (type) {
+      case 'dangerFullAccess':
+        keys('sandbox', policy, ['type'])
+        return { type }
+      case 'externalSandbox': {
+        keys('sandbox', policy, ['type', 'networkAccess'])
+        const networkAccess = string('sandbox.networkAccess', policy.networkAccess)
+        if (networkAccess !== 'restricted' && networkAccess !== 'enabled') return unknownValue('sandbox.networkAccess', networkAccess)
+        return { type, networkAccess }
+      }
+      case 'readOnly':
+        keys('sandbox', policy, ['type', 'networkAccess'])
+        return { type, networkAccess: bool('sandbox.networkAccess', policy.networkAccess) }
+      case 'workspaceWrite': {
+        keys('sandbox', policy, ['type', 'networkAccess', 'writableRoots', 'excludeTmpdirEnvVar', 'excludeSlashTmp'])
+        const roots = policy.writableRoots
+        if (!Array.isArray(roots) || !roots.every(root => typeof root === 'string')) return invalid('sandbox.writableRoots', roots)
+        return {
+          type, writableRoots: roots, networkAccess: bool('sandbox.networkAccess', policy.networkAccess),
+          excludeTmpdirEnvVar: bool('sandbox.excludeTmpdirEnvVar', policy.excludeTmpdirEnvVar),
+          excludeSlashTmp: bool('sandbox.excludeSlashTmp', policy.excludeSlashTmp),
+        }
+      }
+      default: return unknownValue('sandbox.type', type)
+    }
+  }
+  const approval = (value: unknown): ApprovalPolicy => {
+    if (value === 'untrusted' || value === 'on-request' || value === 'never') return value
+    if (typeof value === 'string') return unknownValue('approvalPolicy', value)
+    const policy = object('approvalPolicy', value)
+    keys('approvalPolicy', policy, ['granular'])
+    const flags = object('approvalPolicy.granular', policy.granular)
+    keys('approvalPolicy.granular', flags, ['sandbox_approval', 'rules', 'skill_approval', 'request_permissions', 'mcp_elicitations'])
+    const flag = (name: string) => bool(`approvalPolicy.granular.${name}`, flags[name])
+    return { granular: {
+      sandbox_approval: flag('sandbox_approval'), rules: flag('rules'), skill_approval: flag('skill_approval'),
+      request_permissions: flag('request_permissions'), mcp_elicitations: flag('mcp_elicitations'),
+    } }
+  }
+  const profile = (value: unknown): ThreadSettings['activePermissionProfile'] => {
+    if (value === null) return null
+    const raw = object('activePermissionProfile', value)
+    keys('activePermissionProfile', raw, ['id', 'extends'])
+    return { id: string('activePermissionProfile.id', raw.id), extends: raw.extends === null ? null : string('activePermissionProfile.extends', raw.extends) }
+  }
+  try {
+    const raw = object('thread/resume', result)
+    const approvalsReviewer = string('approvalsReviewer', raw.approvalsReviewer)
+    if (approvalsReviewer !== 'user' && approvalsReviewer !== 'auto_review' && approvalsReviewer !== 'guardian_subagent') {
+      return unknownValue('approvalsReviewer', approvalsReviewer)
+    }
+    return { kind: 'known', settings: {
+      sandbox: sandbox(raw.sandbox), approvalPolicy: approval(raw.approvalPolicy), approvalsReviewer,
+      activePermissionProfile: profile(raw.activePermissionProfile),
+    } }
+  } catch (error) {
+    if (error instanceof UnrecognisedSetting) return { kind: 'unrecognised', reason: error.message }
+    throw error
+  }
+}
+
 export class Daemon {
   private readonly socket: string
 
@@ -131,6 +213,8 @@ export class Daemon {
       }
       const timer = setTimeout(() => fail(new Error(`daemon ${method} got no answer within ${CALL_TIMEOUT_MS} ms`)), CALL_TIMEOUT_MS)
       ws.on('error', error => fail(new Error(`daemon ${method} on ${this.socket}: ${error.message}`)))
+      // The reply id the connection waits for: 1 until initialize answers, then 2. A reply to the other id is invalid.
+      let awaiting: 1 | 2 = 1
       ws.on('open', () => ws.send(JSON.stringify({
         id: 1, method: 'initialize',
         params: { clientInfo: { name: 'claude-errands', version: '0.1.0' }, capabilities: { experimentalApi: true, requestAttestation: false } },
@@ -143,9 +227,18 @@ export class Daemon {
           // A throw here would escape the event callback and leave the promise unsettled.
           return fail(new Error(`daemon ${method} sent a frame that is not JSON: ${String(bytes).slice(0, 200)}`, { cause: error }))
         }
-        if (!isRecord(frame) || (frame.id !== 1 && frame.id !== 2)) return
-        if (frame.error !== undefined) return fail(new DaemonCallError(`daemon ${frame.id === 1 ? 'initialize' : method} failed: ${JSON.stringify(frame.error)}`, frame.error))
+        if (!isRecord(frame) || 'method' in frame || (frame.id !== 1 && frame.id !== 2)) return
+        const operation = awaiting === 1 ? 'initialize' : method
+        if (frame.id !== awaiting) return fail(new Error(`daemon ${operation} sent an invalid reply ${String(bytes).slice(0, 200)}`))
+        const { error } = frame
+        if (!('result' in frame) && isRecord(error) && Number.isInteger(error.code) && typeof error.message === 'string') {
+          return fail(new DaemonCallError(`daemon ${operation} failed: ${JSON.stringify(error)}`, error))
+        }
+        if ('error' in frame || !('result' in frame)) {
+          return fail(new Error(`daemon ${operation} sent an invalid reply ${String(bytes).slice(0, 200)}`))
+        }
         if (frame.id === 1) {
+          awaiting = 2
           ws.send(JSON.stringify({ method: 'initialized' }))
           ws.send(JSON.stringify({ id: 2, method, params }))
           return
@@ -155,6 +248,35 @@ export class Daemon {
         resolve(frame.result)
       })
     })
+  }
+
+  async readSettings(threadId: string, jobId: string): Promise<SettingsRead> {
+    return parseSettings(await this.call('thread/resume', { threadId, excludeTurns: true }), threadId, jobId)
+  }
+
+  async updateSettings(threadId: string, settings: JobSettings): Promise<void> {
+    const { sandbox: sandboxPolicy, approvalPolicy, approvalsReviewer } = settings
+    const result = await this.call('thread/settings/update', { threadId, sandboxPolicy, approvalPolicy, approvalsReviewer })
+    if (!isRecord(result) || Object.keys(result).length !== 0) {
+      throw new Error(`thread ${threadId} received invalid thread/settings/update result ${JSON.stringify(result)}`)
+    }
+  }
+
+  async resumeWithApprovals(threadId: string, jobId: string, prior: JobSettings): Promise<void> {
+    const { approvalPolicy, approvalsReviewer } = prior
+    const result = await this.call('thread/resume', { threadId, excludeTurns: true, approvalPolicy, approvalsReviewer })
+    const read = parseSettings(result, threadId, jobId)
+    if (read.kind === 'unrecognised') throw new Error(`thread ${threadId} job ${jobId} received ${read.reason}`)
+    for (const field of ['approvalPolicy', 'approvalsReviewer'] as const) {
+      const actual = read.settings[field]
+      if (!isDeepStrictEqual(actual, prior[field])) {
+        throw new Error(`thread ${threadId} job ${jobId} received ${field} ${JSON.stringify(actual)} instead of ${JSON.stringify(prior[field])}`)
+      }
+    }
+  }
+
+  async threadStatus(threadId: string): Promise<string> {
+    return parseThread(await this.call('thread/read', { threadId, includeTurns: false }), threadId).status.type
   }
 
   async queueAdd(threadId: string, text: string, clientId: string): Promise<void> {

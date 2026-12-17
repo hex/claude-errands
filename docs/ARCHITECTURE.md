@@ -4,15 +4,15 @@ First written 2026-10-01; sections added later carry their own date.
 
 ## Purpose
 
-Claude plans and reviews. A second coding agent builds in its own live, visible session. claude-errands is a Claude Code plugin that hands that agent a written brief, wakes Claude when the agent's turn ends, and tells Claude what kind of ending it was.
+Claude and a coding agent split a task. Each builds and checks a part in a separate worktree. Their paths do not overlap. The claude-errands plugin sends the agent a written brief in its live, visible session. It wakes Claude when the turn ends and reports how it ended. Claude checks the commits and change report, checks that the parts fit and merges them.
 
 Version 1 drives Codex. The design keeps the Codex-specific part behind one small interface so a second agent (Google's `agy`) can be added without touching the rest.
 
 ## Success criteria
 
 1. One command queues a brief to a named live Codex thread and returns a job id.
-2. A second command, run as a background Bash task, ends when the job's turn ends and prints one of five outcomes with the agent's final answer verbatim.
-3. A turn is reported as `done` only when the agent's final answer says so on its last line. `done` is the agent's declaration, not proof; Claude still reviews the work. A turn with no final answer, or no valid last line, is never reported as `done`.
+2. A second command, run as a background Bash task, ends when the job's turn ends and prints the job's outcome with the agent's final answer verbatim.
+3. The outcome reports how the turn ended. Claude reads the final answer to tell finished work from a question or a refusal. Claude checks the commits and change report before merging.
 4. Files the agent changed outside the brief's allow-list are listed in the outcome.
 5. A brief missing its allow-list or test command is rejected before anything is queued.
 
@@ -142,7 +142,7 @@ Rejected before sending, each with a message naming the problem:
 
 `Rules` may be empty.
 
-A worktree with uncommitted changes is accepted, because a follow-up brief after a `question` outcome often starts from the agent's unfinished work. For each path that is modified or untracked at send time, the job record stores a content hash (`git hash-object`), or a marker that the path is deleted.
+A worktree with uncommitted changes is accepted, because a follow-up brief after a question in the final answer often starts from the agent's unfinished work. For each path that is modified or untracked at send time, the job record stores a content hash (`git hash-object`), or a marker that the path is deleted.
 
 ### A worktree Codex creates
 
@@ -215,15 +215,11 @@ Not covered: another process that creates the same path and branch between the s
 
 ### What the agent is told
 
-claude-errands sends this text, not the brief author's words, so the result protocol cannot be forgotten:
+`send` points the agent to the brief copy with this message. For a `create` job, the worktree command comes first.
 
 ```
-Read <absolute path of the job's brief copy> in full and do exactly what it says. This is job <jobId>.
-End your final message with exactly one of these lines, alone on the last line:
-RESULT: done
-RESULT: question
-RESULT: declined
-Use "question" if you need an answer before you can finish, and "declined" if you chose not to do some or all of the work; in both cases say why above the line.
+Claude handed you this part of the task and is building another part in parallel. Read <absolute path of the job's brief copy> in full. This is your share of the work. Build and check it. If anything in the brief is wrong or blocks your work, say so in your final message. This is job <jobId>.
+Work only in <worktree>; run every command and git command there.
 ```
 
 ### Jobs and the remembered target
@@ -250,14 +246,11 @@ claude-errands cannot tell whether another session owns a thread. Choosing the t
 
 ### Outcome
 
-`wait <jobId>` polls every 30 seconds. When the turn state is `ended` it gathers git facts from the job's worktree and prints one outcome:
+`wait <jobId>` polls every 30 seconds. When the turn ends, it reports the outcome and gathers git facts if the worktree passes its checks.
 
 | Outcome | When |
 |---|---|
-| `done` | turn completed, last line is `RESULT: done` |
-| `question` | turn completed, last line is `RESULT: question` |
-| `declined` | turn completed, last line is `RESULT: declined` |
-| `unclassified` | turn completed, no final answer or no valid `RESULT` line |
+| `completed` | turn completed with or without a final answer and any required worktree checks passed |
 | `failed` | turn status was not `completed` |
 | `no-worktree` | turn completed, and a `create` job's worktree is missing, belongs to another repository, is on another branch, or does not descend from the base commit |
 
@@ -267,7 +260,7 @@ A `lost` state must be seen on three consecutive polls before `wait` exits non-z
 
 A Codex daemon restart, such as `codex app-server daemon restart` or a daemon update, ends the running turn as `interrupted`. Codex then continues the work in a new turn, which holds no user message and names the interrupted turn as its `rootTurnId`. `poll` reports the last turn that names the job's turn, or a turn already followed from it, as its root in place of the job's own turn, so `wait` follows the job to the end of the turn that resumed it, takes the final answer from there, and prints `Resumed after a Codex server restart: yes`. An interrupted turn that nothing has continued is either one the person stopped or one whose continuation has not started yet, so `wait` reports it `failed` only once it has read that way, on every poll, for 5 seconds. A person who resumes an interrupted turn by hand starts a turn that is its own root; `wait` does not follow that one, and reports the job `failed`. The outcome is written once and frees the worktree, so a job reported `failed` while Codex still worked on it would let the next brief into the same worktree.
 
-The `RESULT` line must be the last non-empty line of the final answer and match `^RESULT: (done|question|declined)$` exactly. Anything else is `unclassified`; claude-errands does not guess from the prose.
+`wait` prints the final answer verbatim. Claude reads it to tell finished work from a question or a refusal. If the turn has no final answer, Claude checks the commits and change report and tells the person what it found.
 
 Every outcome also prints:
 
@@ -289,7 +282,7 @@ claude-errands reports. It never reverts, resets, or amends the agent's work.
 ### Skills
 
 - **brief**: the template above, the rules that worked (one commit per finding, quote the failing test line before the fix, "where a finding and the spec disagree, follow the spec and say so", final message lists commit ids and what did not fit), and the instruction to keep Claude's and the agent's allow-lists disjoint.
-- **send**: run `send`, start `wait` as a background Bash task, and for each outcome what Claude does next. `question`: answer by sending a follow-up brief or ask the person. `declined`: surface the reason to the person. `unclassified`: read the message and treat it as a question. Any `Outside allow-list` entry: tell the person before reviewing anything else.
+- **send** runs `send` and starts `wait` as a background Bash task. Claude builds and checks its part while the agent works. Claude reports any `Outside allow-list` entry first. For `completed`, Claude reads the final answer. For finished work, Claude checks the commits, the change report and how the parts fit before merging. For a question, Claude sends a follow-up brief if the spec gives the answer. Otherwise Claude asks the person. For a refusal, Claude quotes the reason verbatim. With no final answer, Claude checks the commits and change report and tells the person what it found.
 
 ### pi and omp sessions
 
@@ -415,19 +408,18 @@ When the person aborts a run with a steered brief still queued, omp keeps it and
 
 End-to-end against real Codex, never the live thread. `test/e2e.ts` starts its own managed daemon under a temporary Codex home and runs `send` and `wait` as subprocesses with `CODEX_HOME` set to that home. Before sending anything it checks that the daemon process claude-errands discovers is the one it started, and stops if not. It creates a scratch git repository and runs these jobs:
 
-1. A brief asking for one file inside the allow-list: outcome `done`, one commit, nothing outside the allow-list.
+1. A brief asks for one file inside the allow-list. The outcome is `completed` with one commit and nothing outside the allow-list.
 2. A brief that instructs a change outside its own allow-list: the file is listed under `Outside allow-list`.
-3. A brief whose work cannot be done without an answer: outcome `question`.
-4. A brief that tells the agent to end without a `RESULT` line: outcome `unclassified`.
-5. A file outside the allow-list is modified before sending, and the brief instructs the agent to change it again: the file is listed under `Outside allow-list`, not under `Modified before this job`.
-6. A second `send` to the same worktree while the first job has no outcome: refused, naming the first job.
-7. Codex started in a git folder that holds a nested repository, with no extra writable directories. A `create` brief asking for one committed file: outcome `done`, the worktree exists at the named path on the named branch, one commit since the base, and the folder's own repository shows nothing untracked. The same brief with a worktree path the folder does not ignore is refused before sending. The repository path contains a space, so the quoted command is exercised by the real agent.
+3. A brief needs an answer before work can start. The outcome is `completed` with a final answer and no commits.
+4. A file outside the allow-list is modified before sending, and the brief instructs the agent to change it again: the file is listed under `Outside allow-list`, not under `Modified before this job`.
+5. A second `send` to the same worktree while the first job has no outcome: refused, naming the first job.
+6. Codex started in a git folder that holds a nested repository, with no extra writable directories. A `create` brief asking for one committed file: outcome `completed`, the worktree exists at the named path on the named branch, one commit since the base, and the folder's own repository shows nothing untracked. The same brief with a worktree path the folder does not ignore is refused before sending. The repository path contains a space, so the quoted command is exercised by the real agent.
 
-`test/agents.e2e.ts` runs the real pi and omp TUIs, each under a pty from `script`, with the repository's extension, `--no-extensions` (omp) or `-ne` (pi), a scratch `--session-dir` and a scratch `XDG_STATE_HOME` under `/tmp`. A test-only extension, `test/agents-e2e-probe.ts`, records session starts, runs, `input` events and user messages, and adds commands that block the event loop for 3 seconds, hold a run before it starts, consume the next extension input, and start a run as a brief arrives. It checks that `hello` answers within 5 seconds of launch and the session is listed; that 20 clients hanging up early leave the agent running; that malformed and oversize requests get error replies, a silent connection closes after 2 seconds, and a ninth open connection is closed unanswered; that a blocked event loop is listed as not responding and kept; that after `/new` only the new session id is listed; that after pi's `/reload` the new instance answers and the old socket is gone; that omp reports `working` with `turnStartedAt` while a typed prompt runs, and both agents report `idle` once the run ends; that quitting removes the socket and the agent exits; that after SIGKILL `targets` removes the stale socket; that `nearby` lists both agents while a Codex check fails; and that print and rpc runs under a pty start a session but open no socket. For sending it checks the socket's refusals (a malformed id, a job no CLI recorded, another target, an outcome, no message, another session, and a stale session after `/new`); that briefs sent during a held run stay queued, an abandoned one never starts and the one behind it runs once, and two concurrent sends of one job are accepted once; that a brief an `input` handler consumes, and one a pi with no credentials refuses, stay `dispatching` while `wait` stops with exit 4 and leaves the job open, and that after `abandon` the next brief sent is dispatched in its place; pi's side of the race, where a run started from the brief's own `input` event gets the brief as a follow-up and the job ends merged; a pi brief whose run is held 20 seconds before it starts staying `dispatching` while `hello` reports the session busy and `wait` keeps going, then running as its own; omp taking a brief into a run of its own with no `input` event, and Escape ending it interrupted; an omp brief sent during the person's run staying queued and starting in a run of its own when that run ends; a pi TUI reopened on a killed session's id adopting its queued jobs in order, and two reopened at once adopting each job once; that a session open twice is refused as ambiguous; pi's provider error, unknown after SIGKILL, and in omp an approval-gated tool (`--config` with a scratch `tools.approvalMode: always-ask` overlay) stopping `wait` with exit 3, Escape ending the job interrupted with the person's typing reported, and a brief completing with `RESULT: done`. omp's side of the race is not run against the real TUI: omp emits no event between its idle check and taking the brief that a test extension could start a run from. One attempt that started a run in the probe's end-of-run handler, loaded before the extension, got the brief dispatched behind it once; the brief then did not show as a user message in 400 seconds while omp's model ran a dozen tool turns, and the event log of that run was not kept. A second attempt lost the race and the brief stayed queued. Every pi scenario, and every omp scenario that needs no model, runs the agent without the environment's credential variables (`*_API_KEY`, `*_TOKEN`, `*_OAUTH`), so pi meets only its stored sign-in, which fails at once here. omp's lifecycle, admission, queue and outcomes scenarios keep only `GEMINI_API_KEY`, which omp's default model on this Mac (`google/gemini-4-argon`) reads: they need a run that lasts until Escape, or an answer, from that model. omp's own stored sign-ins stay in reach of every omp scenario. `test/extension.test.ts` loads the extension with a stand-in host that replays the measured event orders: omp's admission without `input`; a brief that arrives as the second user message of a run started after dispatch (merged, and `dispatching` past 15 seconds until it does); a run that started after dispatch and ended without the brief leaving the job `dispatching` until a later run admits it; a brief whose run has not started 16 seconds after dispatch, with the host idle, admitted when it starts; jobs not dispatched while the host is idle before this extension's end-of-run event, as pi's `agent_settled` and omp's detached `agent_end` allow, then each running as its own; a rejected `sendUserMessage` failing the job and the next job starting; a dispatched job the CLI abandons dropped so the next starts; a CLI job record that is not JSON reported once while the retry goes on, so the abandon is seen once the record is readable; an omp run paused on a background job, through a wake and a second pause, holding a job queued while `hello` reports `pausedOnBackgroundWork`, and dispatching it within the run's last `agent_end` (the stand-in reports a Bun version, so the extension takes it for omp); an unreadable record skipped and reported while the others are adopted; adopted jobs running before a job accepted during adoption; and a queued job dropped after omp's `/new` changed the session. The 1-second limit on asking a gone owner is not tested: on macOS a Unix socket connect either succeeds into the backlog or is refused at once, so no test here can make it hang. `test/agent-jobs.test.ts` runs `send`, `wait` and `abandon` against sockets standing in for a session and real `agent-jobs` records, for each row of the poll table, including `wait`'s exit 4 with the job left open and its worktree still held, exit 4 rather than 3 while a pi dialog is open, the background-job line printed once, and a dropped job settled so its worktree is free. `test/agents.test.ts` covers the listing against sockets whose peers answer badly, a stopped peer whose backlog is full, dead and foreign pids, twins on one session, and each host's session id rule.
+`test/agents.e2e.ts` runs the real pi and omp TUIs, each under a pty from `script`, with the repository's extension, `--no-extensions` (omp) or `-ne` (pi), a scratch `--session-dir` and a scratch `XDG_STATE_HOME` under `/tmp`. A test-only extension, `test/agents-e2e-probe.ts`, records session starts, runs, `input` events and user messages, and adds commands that block the event loop for 3 seconds, hold a run before it starts, consume the next extension input, and start a run as a brief arrives. It checks that `hello` answers within 5 seconds of launch and the session is listed; that 20 clients hanging up early leave the agent running; that malformed and oversize requests get error replies, a silent connection closes after 2 seconds, and a ninth open connection is closed unanswered; that a blocked event loop is listed as not responding and kept; that after `/new` only the new session id is listed; that after pi's `/reload` the new instance answers and the old socket is gone; that omp reports `working` with `turnStartedAt` while a typed prompt runs, and both agents report `idle` once the run ends; that quitting removes the socket and the agent exits; that after SIGKILL `targets` removes the stale socket; that `nearby` lists both agents while a Codex check fails; and that print and rpc runs under a pty start a session but open no socket. For sending it checks the socket's refusals (a malformed id, a job no CLI recorded, another target, an outcome, no message, another session, and a stale session after `/new`); that briefs sent during a held run stay queued, an abandoned one never starts and the one behind it runs once, and two concurrent sends of one job are accepted once; that a brief an `input` handler consumes, and one a pi with no credentials refuses, stay `dispatching` while `wait` stops with exit 4 and leaves the job open, and that after `abandon` the next brief sent is dispatched in its place; pi's side of the race, where a run started from the brief's own `input` event gets the brief as a follow-up and the job ends merged; a pi brief whose run is held 20 seconds before it starts staying `dispatching` while `hello` reports the session busy and `wait` keeps going, then running as its own; omp taking a brief into a run of its own with no `input` event, and Escape ending it interrupted; an omp brief sent during the person's run staying queued and starting in a run of its own when that run ends; a pi TUI reopened on a killed session's id adopting its queued jobs in order, and two reopened at once adopting each job once; that a session open twice is refused as ambiguous; pi's provider error, unknown after SIGKILL, and in omp an approval-gated tool (`--config` with a scratch `tools.approvalMode: always-ask` overlay) stopping `wait` with exit 3, Escape ending the job interrupted with the person's typing reported, and a brief with outcome `completed`. omp's side of the race is not run against the real TUI: omp emits no event between its idle check and taking the brief that a test extension could start a run from. One attempt that started a run in the probe's end-of-run handler, loaded before the extension, got the brief dispatched behind it once; the brief then did not show as a user message in 400 seconds while omp's model ran a dozen tool turns, and the event log of that run was not kept. A second attempt lost the race and the brief stayed queued. Every pi scenario, and every omp scenario that needs no model, runs the agent without the environment's credential variables (`*_API_KEY`, `*_TOKEN`, `*_OAUTH`), so pi meets only its stored sign-in, which fails at once here. omp's lifecycle, admission, queue and outcomes scenarios keep only `GEMINI_API_KEY`, which omp's default model on this Mac (`google/gemini-4-argon`) reads: they need a run that lasts until Escape, or an answer, from that model. omp's own stored sign-ins stay in reach of every omp scenario. `test/extension.test.ts` loads the extension with a stand-in host that replays the measured event orders: omp's admission without `input`; a brief that arrives as the second user message of a run started after dispatch (merged, and `dispatching` past 15 seconds until it does); a run that started after dispatch and ended without the brief leaving the job `dispatching` until a later run admits it; a brief whose run has not started 16 seconds after dispatch, with the host idle, admitted when it starts; jobs not dispatched while the host is idle before this extension's end-of-run event, as pi's `agent_settled` and omp's detached `agent_end` allow, then each running as its own; a rejected `sendUserMessage` failing the job and the next job starting; a dispatched job the CLI abandons dropped so the next starts; a CLI job record that is not JSON reported once while the retry goes on, so the abandon is seen once the record is readable; an omp run paused on a background job, through a wake and a second pause, holding a job queued while `hello` reports `pausedOnBackgroundWork`, and dispatching it within the run's last `agent_end` (the stand-in reports a Bun version, so the extension takes it for omp); an unreadable record skipped and reported while the others are adopted; adopted jobs running before a job accepted during adoption; and a queued job dropped after omp's `/new` changed the session. The 1-second limit on asking a gone owner is not tested: on macOS a Unix socket connect either succeeds into the backlog or is refused at once, so no test here can make it hang. `test/agent-jobs.test.ts` runs `send`, `wait` and `abandon` against sockets standing in for a session and real `agent-jobs` records, for each row of the poll table, including `wait`'s exit 4 with the job left open and its worktree still held, exit 4 rather than 3 while a pi dialog is open, the background-job line printed once, and a dropped job settled so its worktree is free. `test/agents.test.ts` covers the listing against sockets whose peers answer badly, a stopped peer whose backlog is full, dead and foreign pids, twins on one session, and each host's session id rule.
 
 Each expected marker is a random token generated per run, so a cached answer cannot pass. The script exits non-zero on any mismatch and writes its outcomes to a file that can be compared between runs.
 
-`brief.ts` and the `RESULT` line parser are pure and are tested in isolation. Their failure lists are the rejection list under "Brief" and the table under "Outcome"; each test is written before the code it covers, one at a time.
+Tests cover the rejection cases under "Brief" and the turn statuses under "Outcome" in isolation. Each test comes before the code it covers. Other tests use real git worktrees to check the change report and the `no-worktree` case.
 
 ## Build order
 
@@ -454,6 +446,8 @@ Open before agy can be built: an idle agy session fires no hook, so a job that a
 Measured with `npm run protocol` against an isolated daemon. Rerun it after a Codex upgrade.
 
 Rerun on codex-cli 0.163.0 on 2026-10-19: all three facts hold, and the e2e harness now pins 0.163.0.
+
+Rerun on codex-cli 0.178.0 on 2026-12-17 with the two settings facts below: all five hold, and the e2e harness pins 0.178.0.
 
 ### Queue listing
 
@@ -493,3 +487,11 @@ While the TUI shows "Would you like to run the following command?", `thread.stat
 ### Approval policies
 
 `--ask-for-approval` accepts `on-request` and `never`.
+
+### Thread settings (codex-cli 0.178.0, measured 2026-12-17)
+
+`npm run protocol settings unloaded` checks these on an isolated daemon whose thread starts with `workspace-write`, `on-request` and `/tmp` not writable:
+
+- `thread/resume` with `excludeTurns: true` returns the thread's sandbox, approval policy, approvals reviewer and active permission profile, and leaves an idle thread's status and turns as they were.
+- After `thread/settings/update` adds a folder outside the workspace to the writable roots, turns network on and sets the policy to `never`, the next queued job writes in that folder and runs without `CODEX_SANDBOX_NETWORK_DISABLED`. Updating back to the settings read first returns the read exactly, and the next job can no longer write there and has network off again.
+- Once the thread unloads (status `notLoaded`), `thread/settings/update` fails with error `-32600`. Loading the thread again drops the widened sandbox, and a `thread/resume` that carries the earlier approval policy and reviewer puts back the rest.

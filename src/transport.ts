@@ -1,5 +1,13 @@
 // ABOUTME: The two operations that differ per coding agent: deliver a job's text to a live session,
 // ABOUTME: and report what state that job's turn is in. Everything else in claude-errands is agent-agnostic.
+import type { DecideAccess, JobSettings } from './access.ts'
+
+export type SettingsChange =
+  | { kind: 'unchanged'; reason: string }
+  | { kind: 'widened'; prior: JobSettings; applied: JobSettings }
+
+export type SendAccess = { decide: DecideAccess | null; beforeWiden: (prior: JobSettings, applied: JobSettings) => void }
+
 // userIntervened: the person typed into the session during the job's run; only pi and omp can tell, and they report it, nothing more.
 // resumedAfterRestart: a Codex daemon restart interrupted the job's turn and Codex continued the work in another turn, the one reported here.
 export type EndedTurn = { kind: 'ended'; status: 'completed' | 'failed'; finalMessage: string | null; error: string | null; userIntervened?: true; resumedAfterRestart?: true }
@@ -45,7 +53,7 @@ export class TargetClosedError extends Error {
 export class SendRefusedError extends Error {}
 
 export type Transport = {
-  send(target: string, jobId: string, text: string): Promise<void>
+  send(target: string, jobId: string, text: string, access: SendAccess): Promise<SettingsChange>
   poll(target: string, jobId: string): Promise<TurnState>
   // Every live session; one that cannot be read is listed with the reason.
   targets(): Promise<Target[]>

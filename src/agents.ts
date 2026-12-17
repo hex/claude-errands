@@ -4,7 +4,7 @@ import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { loadJob, stateDir } from './job.ts'
-import { SendRefusedError, TargetClosedError, type Target, type TargetActivity, type Transport, type TurnState } from './transport.ts'
+import { SendRefusedError, TargetClosedError, type SettingsChange, type Target, type TargetActivity, type Transport, type TurnState } from './transport.ts'
 
 export type AgentName = 'pi' | 'omp'
 // A file in live/ whose name is not <pi|omp>-<12 hex>-<pid>.sock, so no agent can be named for it.
@@ -314,7 +314,7 @@ const poll = async (target: string, jobId: string): Promise<TurnState> => {
   throw new Error(`agent job record ${jobId} changed owner on 3 reads in a row`)
 }
 
-const send = async (target: string, jobId: string, message: string): Promise<void> => {
+const send = async (target: string, jobId: string, message: string): Promise<SettingsChange> => {
   const { sessionId } = parseTarget(target)
   // The session reads the message from the job record, never from the socket; it must be the one claude-errands built.
   if (loadJob(jobId).message !== message) throw new Error(`job record ${jobId} holds another message than the one to send`)
@@ -325,7 +325,7 @@ const send = async (target: string, jobId: string, message: string): Promise<voi
   const reply: unknown = JSON.parse(result.line)
   if (!isRecord(reply)) throw new Error(`the ${holder.target.agent} session ${target} answered the send with ${result.line}`)
   if (typeof reply.error === 'string') throw new SendRefusedError(`the ${holder.target.agent} session ${target} refused job ${jobId}: ${reply.error}`)
-  if (reply.accepted === true || reply.duplicate === true) return
+  if (reply.accepted === true || reply.duplicate === true) return { kind: 'unchanged', reason: 'pi and omp keep their session settings.' }
   throw new Error(`the ${holder.target.agent} session ${target} answered the send with ${result.line}`)
 }
 

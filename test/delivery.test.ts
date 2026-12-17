@@ -1,13 +1,17 @@
 // ABOUTME: Runs send and wait through the command line against a stand-in daemon process, so a job id is printed
 // ABOUTME: only for a thread that holds the job, and a job parked on a closed thread is reported instead of waited on.
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { setTimeout as pause } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Daemon } from '../src/daemon.ts'
+import type { JobSettings } from '../src/access.ts'
+import type { RecordedSettings } from '../src/job.ts'
 import type { FakeState } from './fake-daemon.ts'
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
@@ -38,28 +42,53 @@ const startDaemon = async (t: TestContext, initial: FakeState) => {
   mkdirSync(directory, { recursive: true })
   const node = join(directory, 'node')
   symlinkSync(process.execPath, node)
-  const stateFile = join(temp(t), 'state.json')
+  const state = temp(t)
+  const stateFile = join(state, 'state.json')
   const write = (state: FakeState): void => writeFileSync(stateFile, JSON.stringify(state))
   write(initial)
   const socket = join(temp(t, '/private/tmp/codex-daemon-'), 'sock')
-  const child = spawn(node, [FAKE, '--managed-daemon', socket, stateFile], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const child = spawn(node, [FAKE, '--managed-daemon', socket, stateFile], { stdio: ['ignore', 'pipe', 'inherit', 'ipc'] })
   t.after(() => new Promise<void>(resolve => { child.once('exit', () => resolve()); child.kill('SIGKILL') }))
   await new Promise<void>((resolve, reject) => {
+    if (!child.stdout) throw new Error('Fake daemon stdout is unavailable')
     child.stdout.once('data', () => resolve())
     child.once('exit', code => reject(new Error(`fake daemon exited with ${code}`)))
   })
-  const state = temp(t)
+  const env = { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: state, CLAUDE_CODE_SESSION_ID: 'test-session' }
+  const run = (args: string[]) => spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 20_000 })
+  const background = (args: string[]) => new Promise<{ status: number | string; stdout: string; stderr: string }>(resolve => {
+    execFile(process.execPath, args, { env, timeout: 20_000 }, (error, stdout, stderr) =>
+      resolve({ status: error ? error.code ?? 'terminated' : 0, stdout, stderr }))
+  })
+  const log = (suffix: string): unknown[] => readFileSync(stateFile + suffix, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const script = `
+    import { send } from './src/cli.ts'
+    const [brief, decision] = process.argv.slice(1)
+    try {
+      await send(brief, 'thread-a', () => () => JSON.parse(decision))
+    } catch (error) {
+      console.error(error.message)
+      process.exitCode = 1
+    }
+  `
   return {
     daemon: new Daemon(socket), write, state,
-    cli: (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], {
-      env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: state, CLAUDE_CODE_SESSION_ID: 'test-session' }, encoding: 'utf8', timeout: 20_000,
-    }),
+    held: () => once(child, 'message', { signal: AbortSignal.timeout(15_000) }),
+    release: (method: string) => child.send(method),
+    startSend: (brief: string, settings: JobSettings) => background(['--input-type=module', '-e', script, brief, JSON.stringify({ kind: 'widen', settings })]),
+    startCli: (...args: string[]) => background([CLI, ...args]),
+    cli: (...args: string[]) => run([CLI, ...args]),
+    cliWith: (extra: Record<string, string>, ...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { env: { ...env, ...extra }, encoding: 'utf8', timeout: 20_000 }),
+    send: (brief: string, applied: JobSettings | string) => run(['--input-type=module', '-e', script, brief,
+      JSON.stringify(typeof applied === 'string' ? { kind: 'unchanged', reason: applied } : { kind: 'widen', settings: applied })]),
+    calls: () => log('.calls') as { method: string; params: Record<string, unknown> }[],
+    snapshots: () => log('.snapshots'),
   }
 }
 
 const NOT_LOADED = { type: 'notLoaded' }
 
-type JobRecord = { id: string; delivery: string; outcome: { kind: string; error: string | null } | null }
+type JobRecord = { id: string; settings: RecordedSettings; delivery: string; outcome: { kind: string; error: string | null } | null }
 
 const records = (state: string): JobRecord[] => readdirSync(join(state, 'claude-errands', 'jobs')).filter(name => name.endsWith('.json'))
   .map(name => JSON.parse(readFileSync(join(state, 'claude-errands', 'jobs', name), 'utf8')) as JobRecord)
@@ -95,7 +124,7 @@ test('a target that closes after the check is refused with no job id, and the wo
   assert.deepEqual({ delivery: refused.delivery, kind: refused.outcome?.kind, error: refused.outcome?.error }, { delivery: 'refused', kind: 'abandoned', error: CLOSED_REFUSAL })
   codex.write({ cwd: worktree, status: { type: 'idle' }, turns: [] })
   const again = codex.cli('send', brief, '--target', THREAD)
-  assert.equal(again.stderr, '')
+  assert.equal(again.stderr, 'Settings unchanged. No Claude permission mode is known for this send.\n')
   assert.match(again.stdout, /^errand-[0-9a-f-]{36}\n$/)
 })
 
@@ -156,7 +185,7 @@ for (const type of ['active', 'systemError']) {
     const { worktree, brief } = repoWithBrief(t)
     const codex = await startDaemon(t, { cwd: worktree, status: { type }, turns: [] })
     const result = codex.cli('send', brief, '--target', THREAD)
-    assert.equal(result.stderr, '')
+    assert.equal(result.stderr, 'Settings unchanged. No Claude permission mode is known for this send.\n')
     assert.equal(result.status, 0)
     assert.match(result.stdout, /^errand-[0-9a-f-]{36}\n$/)
     const queued = await codex.daemon.queueList(THREAD) as Array<{ clientUserMessageId: string }>
@@ -173,7 +202,7 @@ test('the job record holds the exact message the thread was sent and only its ow
   const queued = await codex.daemon.queueList(THREAD) as Array<{ clientUserMessageId: string; input: Array<{ text: string }> }>
   const record = JSON.parse(readFileSync(path, 'utf8')) as { message: string }
   assert.equal(record.message, queued[0]?.input[0]?.text)
-  assert.equal(record.message.split('\n')[0], `Read ${join(codex.state, 'claude-errands', 'jobs', `${id}.brief.md`)} in full and do exactly what it says. This is job ${id}.`)
+  assert.equal(record.message, `Claude handed you this part of the task and is building another part in parallel. Read ${join(codex.state, 'claude-errands', 'jobs', `${id}.brief.md`)} in full. This is your share of the work. Build and check it. If anything in the brief is wrong or blocks your work, say so in your final message. This is job ${id}.\nWork only in ${worktree}; run every command and git command there.`)
 })
 
 for (const [scenario, state] of [
@@ -199,7 +228,7 @@ test('a failed queue call whose job reached the queue of a live thread is a send
   const codex = await startDaemon(t, { cwd: worktree, status: { type: 'idle' }, turns: [], queueAddFails: 'accepted' })
   const result = codex.cli('send', brief, '--target', THREAD)
   const record = onlyRecord(codex.state)
-  assert.equal(result.stderr, '')
+  assert.equal(result.stderr, 'Settings unchanged. No Claude permission mode is known for this send.\n')
   assert.equal(result.stdout, `${record.id}\n`)
   assert.equal(result.status, 0)
   assert.equal(record.delivery, 'sent')
@@ -227,7 +256,7 @@ test('a target that took a job is remembered for the next send', async t => {
   const first = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   assert.equal(codex.cli('abandon', first).status, 0)
   const next = codex.cli('send', brief)
-  assert.equal(next.stderr, '')
+  assert.equal(next.stderr, 'Settings unchanged. No Claude permission mode is known for this send.\n')
   assert.equal(next.status, 0)
   const queued = await codex.daemon.queueList(THREAD) as Array<{ clientUserMessageId: string }>
   assert.deepEqual(queued.map(entry => entry.clientUserMessageId), [first, next.stdout.trim()])
@@ -237,7 +266,7 @@ test('a send to a live thread prints the job id, records it as sent, and leaves 
   const { worktree, brief } = repoWithBrief(t)
   const codex = await startDaemon(t, { cwd: worktree, status: { type: 'idle' }, turns: [] })
   const result = codex.cli('send', brief, '--target', THREAD)
-  assert.equal(result.stderr, '')
+  assert.equal(result.stderr, 'Settings unchanged. No Claude permission mode is known for this send.\n')
   assert.equal(result.status, 0)
   assert.match(result.stdout, /^errand-[0-9a-f-]{36}\n$/)
   const id = result.stdout.trim()
@@ -267,12 +296,12 @@ test('wait still reports the outcome of a job whose turn ended before its thread
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   codex.write({
     cwd: worktree, status: NOT_LOADED,
-    turns: [{ id: 'turn-1', status: 'completed', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }] }],
+    turns: [{ id: 'turn-1', status: 'completed', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }] }],
   })
   const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
   assert.equal(result.stderr, '')
   assert.equal(result.status, 0)
-  assert.equal(result.stdout, `Job: ${id}\nOutcome: done\nFinal answer:\nRESULT: done\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.equal(result.stdout, `Job: ${id}\nOutcome: completed\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer:\nDid it.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 const awaitingApproval = (worktree: string, id: string): FakeState => ({
@@ -300,13 +329,13 @@ test('wait keeps waiting through an approval answered within 4 polls and reports
     ...awaitingApproval(worktree, id),
     after: {
       reads: 4,
-      state: { cwd: worktree, status: { type: 'idle' }, turns: [{ id: 'turn-1', status: 'completed', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }] }] },
+      state: { cwd: worktree, status: { type: 'idle' }, turns: [{ id: 'turn-1', status: 'completed', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }] }] },
     },
   })
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
   assert.equal(result.status, 0)
-  assert.equal(result.stdout, `Job ${id} is waiting on an approval in the agent's pane.\nJob: ${id}\nOutcome: done\nFinal answer:\nRESULT: done\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.equal(result.stdout, `Job ${id} is waiting on an approval in the agent's pane.\nJob: ${id}\nOutcome: completed\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer:\nDid it.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 // What thread/read showed on codex 0.169.0 after `codex app-server daemon restart` hit a running turn (2026-11-15):
@@ -314,13 +343,13 @@ test('wait keeps waiting through an approval answered within 4 polls and reports
 const interruptedByRestart = (id: string) =>
   ({ id: 'turn-1', rootTurnId: 'turn-1', status: 'interrupted', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'commentary', text: 'Reading the brief.' }] })
 const resumed = (status: string, items: { type: string; phase?: string; text?: string }[]) => ({ id: 'turn-2', rootTurnId: 'turn-1', status, error: null, items })
-const RESUMED_DONE = (id: string): string => `Job: ${id}\nOutcome: done\nResumed after a Codex server restart: yes\nFinal answer:\nRESULT: done\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`
+const RESUMED_DONE = (id: string): string => `Job: ${id}\nOutcome: completed\nResumed after a Codex server restart: yes\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer:\nDid it.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`
 
 test('wait reports the end of the turn Codex resumed an interrupted job in, and says it was resumed', async t => {
   const { worktree, brief } = repoWithBrief(t)
   const codex = await startDaemon(t, { cwd: worktree, status: { type: 'idle' }, turns: [] })
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
-  codex.write({ cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }])] })
+  codex.write({ cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }])] })
   const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
   assert.equal(result.stderr, '')
   assert.equal(result.status, 0)
@@ -333,7 +362,7 @@ test('wait keeps waiting while the turn Codex resumed an interrupted job in is s
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   codex.write({
     cwd: worktree, status: { type: 'active', activeFlags: [] }, turns: [interruptedByRestart(id), resumed('inProgress', [])],
-    after: { reads: 3, state: { cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }])] } },
+    after: { reads: 3, state: { cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }])] } },
   })
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
@@ -347,7 +376,7 @@ test('wait does not fail an interrupted job on the poll before Codex has started
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   codex.write({
     cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id)],
-    after: { reads: 1, state: { cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }])] } },
+    after: { reads: 1, state: { cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }])] } },
   })
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
@@ -363,7 +392,7 @@ test('wait reports an interrupted job that nothing resumed as failed once it has
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
   assert.equal(result.status, 0)
-  assert.equal(result.stdout, `Job: ${id}\nOutcome: failed\nError: turn status interrupted: null\nFinal answer: none (the turn had no final answer)\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.equal(result.stdout, `Job: ${id}\nOutcome: failed\nError: turn status interrupted: null\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer: none (the turn had no final answer)\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 test('wait reports a resumed turn that was itself interrupted as failed, and still says the job was resumed', async t => {
@@ -374,7 +403,7 @@ test('wait reports a resumed turn that was itself interrupted as failed, and sti
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
   assert.equal(result.status, 0)
-  assert.equal(result.stdout, `Job: ${id}\nOutcome: failed\nError: turn status interrupted: null\nResumed after a Codex server restart: yes\nFinal answer: none (the turn had no final answer)\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.equal(result.stdout, `Job: ${id}\nOutcome: failed\nError: turn status interrupted: null\nResumed after a Codex server restart: yes\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer: none (the turn had no final answer)\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 test('wait follows a job resumed on a later poll, however short the polling interval', async t => {
@@ -383,7 +412,7 @@ test('wait follows a job resumed on a later poll, however short the polling inte
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   codex.write({
     cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id)],
-    after: { reads: 4, state: { cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }])] } },
+    after: { reads: 4, state: { cwd: worktree, status: { type: 'idle' }, turns: [interruptedByRestart(id), resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }])] } },
   })
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
@@ -396,7 +425,7 @@ test('wait follows a job through two restarts to the last turn that resumed it',
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   codex.write({ cwd: worktree, status: { type: 'idle' }, turns: [
     interruptedByRestart(id), resumed('interrupted', []),
-    { id: 'turn-3', rootTurnId: 'turn-1', status: 'completed', error: null, items: [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }] },
+    { id: 'turn-3', rootTurnId: 'turn-1', status: 'completed', error: null, items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }] },
   ] })
   const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
   assert.equal(result.stderr, '')
@@ -409,12 +438,12 @@ test('wait does not follow a turn that names the job\'s turn as its root while t
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   const running = { id: 'turn-1', rootTurnId: 'turn-1', status: 'inProgress', error: null, items: [{ type: 'userMessage', clientId: id }] }
   codex.write({
-    cwd: worktree, status: { type: 'active', activeFlags: [] }, turns: [running, resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: declined' }])],
-    after: { reads: 3, state: { cwd: worktree, status: { type: 'idle' }, turns: [{ ...running, status: 'completed', items: [...running.items, { type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }] }] } },
+    cwd: worktree, status: { type: 'active', activeFlags: [] }, turns: [running, resumed('completed', [{ type: 'agentMessage', phase: 'final_answer', text: 'I declined.' }])],
+    after: { reads: 3, state: { cwd: worktree, status: { type: 'idle' }, turns: [{ ...running, status: 'completed', items: [...running.items, { type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }] }] } },
   })
   const result = codex.cli('wait', id, '--interval', '0.01', '--timeout', '1')
   assert.equal(result.stderr, '')
-  assert.equal(result.stdout, `Job: ${id}\nOutcome: done\nFinal answer:\nRESULT: done\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.equal(result.stdout, `Job: ${id}\nOutcome: completed\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer:\nDid it.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 test('wait lists files the job\'s branch took in from another branch under their own heading, apart from the allow-list', async t => {
@@ -432,11 +461,11 @@ test('wait lists files the job\'s branch took in from another branch under their
   git('merge', '-q', '--ff-only', 'up')
   codex.write({
     cwd: worktree, status: { type: 'idle' },
-    turns: [{ id: 'turn-1', status: 'completed', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }] }],
+    turns: [{ id: 'turn-1', status: 'completed', error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }] }],
   })
   const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
   assert.equal(result.stderr, '')
-  assert.equal(result.stdout, `Job: ${id}\nOutcome: done\nFinal answer:\nRESULT: done\nCommits:\n  none\nOutside allow-list:\n  none\nBrought in from up at ${upstream}, not counted against the allow-list:\n  docs/up.md\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.equal(result.stdout, `Job: ${id}\nOutcome: completed\nSettings unchanged. No Claude permission mode is known for this send.\nFinal answer:\nDid it.\nCommits:\n  none\nOutside allow-list:\n  none\nBrought in from up at ${upstream}, not counted against the allow-list:\n  docs/up.md\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 test('wait follows a job to a turn that resumed the turn that resumed it', async t => {
@@ -445,9 +474,526 @@ test('wait follows a job to a turn that resumed the turn that resumed it', async
   const id = codex.cli('send', brief, '--target', THREAD).stdout.trim()
   codex.write({ cwd: worktree, status: { type: 'idle' }, turns: [
     interruptedByRestart(id), resumed('interrupted', []),
-    { id: 'turn-3', rootTurnId: 'turn-2', status: 'completed', error: null, items: [{ type: 'agentMessage', phase: 'final_answer', text: 'RESULT: done' }] },
+    { id: 'turn-3', rootTurnId: 'turn-2', status: 'completed', error: null, items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Did it.' }] },
   ] })
   const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
   assert.equal(result.stderr, '')
   assert.equal(result.stdout, RESUMED_DONE(id))
+})
+
+const prior: JobSettings = { sandbox: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' }
+const applied: JobSettings = { sandbox: { type: 'readOnly', networkAccess: true }, approvalPolicy: 'untrusted', approvalsReviewer: 'user' }
+const idle = (cwd: string): FakeState => ({ cwd, status: { type: 'idle' }, turns: [], settings: { ...prior, activePermissionProfile: null } })
+// The thread as a job left it: holding the job's settings.
+const holding = (state: FakeState, settings: JobSettings = applied): FakeState => ({ ...state, settings: { ...settings, activePermissionProfile: null } })
+const turnFor = (id: string, status: string) => ({
+  id: 'turn', status, error: null, items: [{ type: 'userMessage', clientId: id }, { type: 'agentMessage', phase: 'final_answer', text: 'Finished.' }],
+})
+const update = ({ sandbox, approvalPolicy, approvalsReviewer }: JobSettings) => ({
+  method: 'thread/settings/update', params: { threadId: THREAD, sandboxPolicy: sandbox, approvalPolicy, approvalsReviewer },
+})
+const read = { method: 'thread/resume', params: { threadId: THREAD, excludeTurns: true } }
+const settingsCalls = (codex: Awaited<ReturnType<typeof startDaemon>>) =>
+  codex.calls().filter(call => call.method === 'thread/settings/update' || call.method === 'thread/resume')
+const widened = async (t: TestContext, change = applied) => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, { ...idle(worktree), requestId: 2 })
+  const result = codex.send(brief, change)
+  assert.equal(result.stderr, `Settings widened from ${JSON.stringify(prior)} to ${JSON.stringify(change)}.\n`)
+  const { id } = onlyRecord(codex.state)
+  assert.deepEqual([result.status, result.stdout], [0, `${id}\n`])
+  assert.deepEqual(codex.snapshots(), [[{ kind: 'widened', prior, applied: change, restoredAt: null }]])
+  assert.deepEqual(codex.calls().slice(-2).map(call => call.method), ['thread/settings/update', 'thread/queue/add'])
+  return { codex, id, worktree, brief }
+}
+
+for (const status of ['completed', 'failed']) {
+  test(`settings restore after a ${status} turn and stay restored on a second wait`, async t => {
+    const { codex, id, worktree } = await widened(t)
+    codex.write(holding({ ...idle(worktree), turns: [turnFor(id, status)], requestId: 1 }))
+    const error = status === 'failed' ? 'Error: turn status failed: null\n' : ''
+    const expected = `Job: ${id}\nOutcome: ${status}\n${error}Settings widened and restored.\nFinal answer:\nFinished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`
+    for (let i = 0; i < 2; i++) {
+      const result = codex.cli('wait', id)
+      assert.deepEqual([result.status, result.stderr, result.stdout], [0, '', expected])
+    }
+    assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+    const { settings } = onlyRecord(codex.state)
+    assert.equal(settings.kind, 'widened')
+    assert.ok(settings.restoredAt !== null)
+    assert.equal(new Date(settings.restoredAt).toISOString(), settings.restoredAt)
+  })
+}
+
+test('settings restore on abandon of a loaded job', async t => {
+  const { codex, id } = await widened(t)
+  const result = codex.cli('abandon', id)
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+})
+
+test("settings restore puts back only the fields that still hold the job's values", async t => {
+  const { codex, id, worktree } = await widened(t)
+  const changed: JobSettings = { ...applied, approvalPolicy: 'never' }
+  codex.write({ ...idle(worktree), settings: { ...changed, activePermissionProfile: null } })
+  const result = codex.cli('abandon', id)
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update({ ...prior, approvalPolicy: 'never' })])
+})
+
+test("settings restore turns the job's network off and keeps a writable root added during the job", async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const sandbox = (writableRoots: string[], networkAccess: boolean) =>
+    ({ type: 'workspaceWrite', writableRoots, networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false }) as const
+  const launch: JobSettings = { sandbox: sandbox([], false), approvalPolicy: 'on-request', approvalsReviewer: 'user' }
+  const job: JobSettings = { ...launch, sandbox: sandbox([], true) }
+  const codex = await startDaemon(t, holding(idle(worktree), launch))
+  assert.equal(codex.send(brief, job).status, 0)
+  const { id } = onlyRecord(codex.state)
+  codex.write(holding(idle(worktree), { ...job, sandbox: sandbox(['/added'], true) }))
+  assert.deepEqual([codex.cli('abandon', id).status], [0])
+  assert.deepEqual(settingsCalls(codex), [read, update(job), read, update({ ...launch, sandbox: sandbox(['/added'], false) })])
+})
+
+test('settings restore changes nothing on a thread that no longer holds any of the job\'s values', async t => {
+  const { codex, id, worktree } = await widened(t)
+  codex.write(idle(worktree))
+  const result = codex.cli('abandon', id)
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read])
+  const { settings } = onlyRecord(codex.state)
+  assert.ok(settings.kind === 'widened' && settings.restoredAt !== null)
+})
+
+test('settings restore approvals on an unloaded thread only after an empty queue check', async t => {
+  const { codex, id, worktree } = await widened(t)
+  codex.write({ cwd: worktree, status: NOT_LOADED, turns: [], queueLost: true })
+  const result = codex.cli('abandon', id)
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  assert.deepEqual(codex.calls().slice(-3), [
+    { method: 'thread/read', params: { threadId: THREAD, includeTurns: false } },
+    { method: 'thread/queue/list', params: { threadId: THREAD } },
+    { method: 'thread/resume', params: { threadId: THREAD, excludeTurns: true, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' } },
+  ])
+})
+
+test('settings stay pending behind a parked job until a settled wait can restore them', async t => {
+  const { codex, id, worktree } = await widened(t)
+  codex.write({ cwd: worktree, status: NOT_LOADED, turns: [] })
+  const pending = 'resuming would start a parked job (queue length 1)'
+  const reason = `claude-errands: thread ${THREAD} job ${id} still needs its settings restored because ${pending}\n`
+  const abandoned = codex.cli('abandon', id)
+  assert.deepEqual([abandoned.status, abandoned.stderr, abandoned.stdout], [1, reason, `Job ${id} abandoned; worktree ${worktree} is free. The agent was not stopped.\n`])
+  assert.deepEqual(onlyRecord(codex.state).settings, { kind: 'widened', prior, applied, restoredAt: null, pending })
+  const waiting = codex.cli('wait', id)
+  assert.deepEqual([waiting.status, waiting.stderr, waiting.stdout], [1, reason, `Job: ${id}\nOutcome: abandoned\nSettings widened and not yet restored.\nFinal answer: none (the turn had no final answer)\n`])
+  const listing = codex.cli('targets')
+  assert.deepEqual([listing.status, listing.stderr], [1, reason])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied)])
+  codex.write(holding(idle(worktree)))
+  const retried = codex.cli('wait', id)
+  assert.deepEqual([retried.status, retried.stderr, retried.stdout], [0, '', `Job: ${id}\nOutcome: abandoned\nSettings widened and restored.\nFinal answer: none (the turn had no final answer)\n`])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+})
+
+test('settings need no resume when unloading reset the only sandbox change', async t => {
+  const change = { ...prior, sandbox: applied.sandbox }
+  const { codex, id, worktree } = await widened(t, change)
+  codex.write({ cwd: worktree, status: NOT_LOADED, turns: [] })
+  const count = codex.calls().length
+  assert.equal(codex.cli('abandon', id).status, 0)
+  assert.deepEqual(codex.calls().slice(count), [{ method: 'thread/read', params: { threadId: THREAD, includeTurns: false } }])
+  const { settings } = onlyRecord(codex.state)
+  assert.equal(settings.kind, 'widened')
+  assert.ok(settings.restoredAt !== null)
+})
+
+for (const [scenario, fields, reason, calls] of [
+  ['busy thread', { status: { type: 'active' } }, 'Thread status is active.', []],
+  ['missing method', { resumeMissing: true }, 'Per-job settings need codex-cli 0.178.0.', [read]],
+  ['unknown sandbox key', { settings: { ...prior, activePermissionProfile: null, sandbox: { ...prior.sandbox, other: true } } }, 'unrecognised sandbox key "other"', [read]],
+  ['decision', {}, 'Keep the thread settings.', [read]],
+] as const) {
+  test(`settings stay unchanged for ${scenario}`, async t => {
+    const { worktree, brief } = repoWithBrief(t)
+    const codex = await startDaemon(t, { ...idle(worktree), ...fields })
+    const result = codex.send(brief, scenario === 'decision' ? reason : applied)
+    assert.deepEqual([result.status, result.stderr], [0, `Settings unchanged. ${reason}\n`])
+    assert.deepEqual(onlyRecord(codex.state).settings, { kind: 'unchanged', reason })
+    assert.deepEqual(settingsCalls(codex), calls)
+    assert.equal(codex.calls().at(-1)?.method, 'thread/queue/add')
+  })
+}
+
+test('settings stay unchanged with no decision or with another job queued', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, idle(worktree))
+  const first = codex.cli('send', brief, '--target', THREAD)
+  assert.equal(first.stderr, 'Settings unchanged. No Claude permission mode is known for this send.\n')
+  assert.equal(codex.cli('abandon', first.stdout.trim()).status, 0)
+  const next = codex.send(brief, applied)
+  assert.deepEqual([next.status, next.stderr], [0, 'Settings unchanged. Thread queue length is 1.\n'])
+  assert.deepEqual(settingsCalls(codex), [])
+  assert.equal(codex.calls().filter(call => call.method === 'thread/queue/add').length, 2)
+})
+
+test('settings update refusal frees the job without queueing or restoring', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, { ...idle(worktree), updateFails: true })
+  const result = codex.send(brief, applied)
+  const { id, settings, delivery, outcome } = onlyRecord(codex.state)
+  const reason = `thread thread-a refused job ${id} because daemon thread/settings/update failed: {"code":-32600,"message":"update refused"}`
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', reason + '\n'])
+  assert.deepEqual([settings, delivery, outcome?.kind, outcome?.error], [{ kind: 'unchanged', reason }, 'refused', 'abandoned', reason])
+  const calls = codex.calls()
+  assert.equal(calls.at(-1)?.method, 'thread/settings/update')
+  assert.equal(codex.cli('wait', id).status, 0)
+  assert.deepEqual(codex.calls(), calls)
+})
+
+test('settings restore immediately when the queue refuses a widened job', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, { ...idle(worktree), queueAddFails: 'rejected' })
+  const result = codex.send(brief, applied)
+  const { id, delivery } = onlyRecord(codex.state)
+  assert.deepEqual([result.status, result.stdout, result.stderr, delivery], [1, '', `delivery of job ${id} is unknown and it was not sent again; check it with: wait ${id}\n`, 'unknown'])
+  assert.deepEqual(codex.calls().slice(-6).map(call => call.method), ['thread/queue/add', 'thread/read', 'thread/resume', 'thread/settings/update', 'thread/queue/list', 'thread/read'])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+})
+
+test('settings held by a running job block a second job until send restores the first', async t => {
+  const { codex, id } = await widened(t)
+  const { worktree, brief } = repoWithBrief(t)
+  codex.write({ ...idle(worktree), status: { type: 'active' }, turns: [turnFor(id, 'inProgress')] })
+  const refused = codex.send(brief, applied)
+  const other = records(codex.state).find(record => record.id !== id)
+  assert.deepEqual([refused.status, refused.stderr, other?.delivery], [1, `thread thread-a refused job ${other?.id} because job ${id} still holds the settings. Wait for it or abandon it.\n`, 'refused'])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied)])
+  codex.write(holding({ ...idle(worktree), turns: [turnFor(id, 'completed')] }))
+  const next = codex.send(brief, applied)
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior), read, update(applied)])
+})
+
+test('settings restore on targets after interruption but nearby never restores', async t => {
+  const { codex, id, worktree } = await widened(t)
+  codex.write(holding({ ...idle(worktree), turns: [turnFor(id, 'interrupted')] }))
+  assert.equal(codex.cli('nearby', worktree).status, 0)
+  assert.deepEqual(settingsCalls(codex), [read, update(applied)])
+  const result = codex.cli('targets')
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, '', ''])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+  assert.equal(onlyRecord(codex.state).outcome, null)
+})
+
+test('settings remain widened during a timeout and an approval stop', async t => {
+  const { codex, id, worktree } = await widened(t)
+  const running = codex.cli('wait', id, '--timeout', '0.0001', '--interval', '0.01')
+  assert.deepEqual([running.status, running.stdout], [0, `Job: ${id}\nstill running\n`])
+  codex.write({ ...idle(worktree), status: { type: 'active', activeFlags: ['waitingOnApproval'] }, turns: [turnFor(id, 'inProgress')] })
+  assert.equal(codex.cli('wait', id, '--interval', '0.01').status, 3)
+  assert.deepEqual(settingsCalls(codex), [read, update(applied)])
+  assert.equal(onlyRecord(codex.state).outcome, null)
+})
+
+test('settings read never resumes a thread that closed during the queue check', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, { ...idle(worktree), after: { reads: 2, state: { cwd: worktree, status: NOT_LOADED, turns: [] } } })
+  const refused = codex.send(brief, applied)
+  assert.deepEqual([refused.status, refused.stderr, onlyRecord(codex.state).delivery], [1, CLOSED_REFUSAL + '\n', 'refused'])
+  assert.deepEqual(settingsCalls(codex), [])
+  assert.deepEqual(await codex.daemon.queueList(THREAD), [])
+})
+
+test('settings restore failure keeps the report and targets retries the settled job', async t => {
+  const { codex, id, worktree } = await widened(t)
+  codex.write(holding({ ...idle(worktree), turns: [turnFor(id, 'completed')], updateFails: true }))
+  const failed = codex.cli('wait', id)
+  const pending = 'daemon thread/settings/update failed: {"code":-32600,"message":"update refused"}'
+  assert.deepEqual([failed.status, failed.stderr], [1, `claude-errands: thread thread-a job ${id} still needs its settings restored because ${pending}\n`])
+  assert.equal(failed.stdout, `Job: ${id}\nOutcome: completed\nSettings widened and not yet restored.\nFinal answer:\nFinished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
+  assert.deepEqual(onlyRecord(codex.state).settings, { kind: 'widened', prior, applied, pending, restoredAt: null })
+  codex.write(holding(idle(worktree)))
+  const retried = codex.cli('targets')
+  assert.deepEqual([retried.status, retried.stderr], [0, ''])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior), read, update(prior)])
+  const { settings } = onlyRecord(codex.state)
+  assert.equal(settings.kind, 'widened')
+  assert.ok(settings.restoredAt !== null)
+})
+
+for (const updateFails of [false, true]) {
+  test(`lost update reply refuses the job and keeps the restore record with updateFails=${updateFails}`, async t => {
+    const { worktree, brief } = repoWithBrief(t)
+    const codex = await startDaemon(t, { ...idle(worktree), loseUpdateReply: true, updateFails })
+    const result = codex.send(brief, applied)
+    const { id, settings, delivery, outcome } = onlyRecord(codex.state)
+    assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+    const pending = 'daemon thread/settings/update failed: {"code":-32600,"message":"update refused"}'
+    const failure = `thread thread-a refused job ${id} because daemon thread/settings/update sent a frame that is not JSON: lost reply`
+    const reason = updateFails ? `${failure}. thread thread-a job ${id} still needs its settings restored because ${pending}` : failure
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', reason + '\n'])
+    assert.deepEqual([delivery, outcome?.kind, outcome?.error], ['refused', 'abandoned', reason])
+    assert.equal(settings.kind, 'widened')
+    if (updateFails) {
+      assert.deepEqual(settings, { kind: 'widened', prior, applied, restoredAt: null, pending })
+    } else {
+      assert.ok(settings.restoredAt !== null)
+      assert.deepEqual(settings, { kind: 'widened', prior, applied, restoredAt: new Date(settings.restoredAt).toISOString() })
+    }
+    assert.deepEqual(await codex.daemon.queueList(THREAD), [])
+  })
+}
+
+test('invalid settings lock owner refuses delivery without polling and frees the worktree', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, idle(worktree))
+  const lock = join(codex.state, 'claude-errands', 'locks', `thread-${createHash('sha256').update(THREAD).digest('hex')}`)
+  mkdirSync(lock, { recursive: true })
+  const marker = join(lock, 'invalid-owner')
+  writeFileSync(marker, 'other-job')
+  const result = codex.send(brief, applied)
+  const { id, delivery, outcome } = onlyRecord(codex.state)
+  const reason = `thread thread-a job ${id} found invalid settings lock invalid-owner`
+  assert.equal(delivery, 'refused')
+  assert.deepEqual([outcome?.kind, outcome?.error], ['abandoned', reason])
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', reason + '\n'])
+  assert.deepEqual(codex.calls().map(call => call.method), ['thread/read'])
+  rmSync(marker)
+  assert.equal(codex.send(brief, applied).status, 0)
+})
+
+test('interrupted turn holds the settings when another job tries to send', async t => {
+  const { codex, id } = await widened(t)
+  const { worktree, brief } = repoWithBrief(t)
+  codex.write({ ...idle(worktree), turns: [turnFor(id, 'interrupted')] })
+  const result = codex.send(brief, applied)
+  const other = records(codex.state).find(record => record.id !== id)
+  assert.equal(other?.delivery, 'refused')
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `thread thread-a refused job ${other.id} because job ${id} still holds the settings. Wait for it or abandon it.\n`])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied)])
+  assert.deepEqual(records(codex.state).find(record => record.id === id)?.settings, { kind: 'widened', prior, applied, restoredAt: null })
+})
+
+for (const updateFails of [false, true]) {
+  test(`missing worktree fails capture after a restore attempt with updateFails=${updateFails}`, async t => {
+    const { codex, id, worktree } = await widened(t)
+    codex.write(holding({ ...idle(worktree), turns: [turnFor(id, 'completed')], updateFails }))
+    const base = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+    rmSync(worktree, { recursive: true })
+    const result = codex.cli('wait', id)
+    assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+    const pending = 'daemon thread/settings/update failed: {"code":-32600,"message":"update refused"}'
+    const failure = updateFails ? `thread thread-a job ${id} still needs its settings restored because ${pending}. ` : ''
+    const gitError = `fatal: cannot change to '${worktree}': No such file or directory\n`
+    const capture = `thread thread-a job ${id} could not capture the outcome. Command failed: git -C ${worktree} diff --name-only -z --no-renames ${base} HEAD\n${gitError}`
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `${gitError}claude-errands: ${failure}${capture}\n`])
+    const { settings, outcome } = onlyRecord(codex.state)
+    assert.equal(outcome, null)
+    assert.equal(settings.kind, 'widened')
+    assert.equal(settings.restoredAt === null, updateFails)
+    assert.equal(settings.pending, updateFails ? pending : undefined)
+  })
+}
+
+for (const state of ['running', 'lost', 'queued', 'waitingOnApproval']) {
+  test(`targets reports a widening left in place for a ${state} job`, async t => {
+    const { codex, id, worktree } = await widened(t)
+    const active = state === 'running' || state === 'waitingOnApproval'
+    codex.write({
+      ...idle(worktree), queueLost: state === 'lost', turns: active ? [turnFor(id, 'inProgress')] : [],
+      status: { type: active ? 'active' : 'idle', activeFlags: state === 'waitingOnApproval' ? ['waitingOnApproval'] : [] },
+    })
+    const result = codex.cli('targets')
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `claude-errands: thread thread-a job ${id} is ${state} and still holds widened settings. Run wait ${id} or abandon ${id}.\n`])
+    assert.deepEqual(settingsCalls(codex), [read, update(applied)])
+    assert.deepEqual(onlyRecord(codex.state).settings, { kind: 'widened', prior, applied, restoredAt: null })
+  })
+}
+
+for (const readFails of [true, false]) {
+  test(`abandon retries a settled restore once with readFails=${readFails}`, async t => {
+    const { codex, id, worktree } = await widened(t)
+    codex.write({ ...idle(worktree), readFails: true })
+    const reason = 'daemon thread/read failed: {"code":-32600,"message":"thread unavailable"}'
+    const first = codex.cli('abandon', id)
+    assert.deepEqual([first.status, first.stderr], [1, `claude-errands: thread thread-a job ${id} still needs its settings restored because ${reason}\n`])
+    codex.write(holding({ ...idle(worktree), readFails }))
+    const count = codex.calls().length
+    const retry = codex.cli('abandon', id)
+    const report = readFails
+      ? `Dropped the restore for thread thread-a job ${id} because ${reason}.\nSet these settings by hand in thread thread-a.\n${JSON.stringify(prior)}\n`
+      : `Restored settings for thread thread-a job ${id}.\n`
+    assert.deepEqual([retry.status, retry.stderr, retry.stdout], [0, '', report])
+    const status = { method: 'thread/read', params: { threadId: THREAD, includeTurns: false } }
+    assert.deepEqual(codex.calls().slice(count), readFails ? [status] : [status, read, update(prior)])
+    const { settings } = onlyRecord(codex.state)
+    assert.equal(settings.kind, 'widened')
+    if (readFails) {
+      assert.ok('droppedAt' in settings && typeof settings.droppedAt === 'string')
+      assert.deepEqual(settings, { kind: 'widened', prior, applied, restoredAt: null, droppedAt: new Date(settings.droppedAt).toISOString(), dropReason: reason })
+    }
+    const calls = codex.calls()
+    const waited = codex.cli('wait', id)
+    const line = readFails ? 'Settings widened. Restore dropped. Set the prior settings by hand.' : 'Settings widened and restored.'
+    assert.deepEqual([waited.status, waited.stderr, waited.stdout], [0, '', `Job: ${id}\nOutcome: abandoned\n${line}\nFinal answer: none (the turn had no final answer)\n`])
+    const listing = codex.cli('targets')
+    assert.deepEqual([listing.status, listing.stderr, listing.stdout], [0, '', ''])
+    const again = codex.cli('abandon', id)
+    assert.deepEqual([again.status, again.stderr], [1, `claude-errands: job ${id} already has outcome abandoned\n`])
+    assert.deepEqual(codex.calls().slice(calls.length), [{ method: 'thread/loaded/list', params: { cursor: null, limit: 100 } }])
+  })
+}
+
+test('a null error during widening triggers an immediate restore', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, { ...idle(worktree), updateReply: { index: 1, frame: { id: 2, error: null } } })
+  const result = codex.send(brief, applied)
+  const { id, settings, delivery } = onlyRecord(codex.state)
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+  assert.deepEqual([result.status, delivery, result.stderr], [1, 'refused', `thread thread-a refused job ${id} because daemon thread/settings/update sent an invalid reply {"id":2,"error":null}\n`])
+  assert.equal(settings.kind, 'widened')
+  assert.equal(typeof settings.restoredAt, 'string')
+  assert.deepEqual(settings, { kind: 'widened', prior, applied, restoredAt: new Date(String(settings.restoredAt)).toISOString() })
+})
+
+for (const field of ['result', 'approvalPolicy', 'approvalsReviewer'] as const) {
+  test(`restore stays pending after an incorrect ${field}`, async t => {
+    const { codex, id, worktree } = await widened(t)
+    codex.write(field === 'result'
+      ? holding({ ...idle(worktree), updateReply: { index: 2, frame: { id: 2 } } })
+      : { ...idle(worktree), status: NOT_LOADED, queueLost: true, settings: { ...prior, [field]: applied[field], activePermissionProfile: null } })
+    const pending = field === 'result' ? 'daemon thread/settings/update sent an invalid reply {"id":2}'
+      : `thread thread-a job ${id} received ${field} ${JSON.stringify(applied[field])} instead of ${JSON.stringify(prior[field])}`
+    const result = codex.cli('abandon', id)
+    assert.deepEqual([result.status, result.stderr], [1, `claude-errands: thread thread-a job ${id} still needs its settings restored because ${pending}\n`])
+    assert.deepEqual(onlyRecord(codex.state).settings, { kind: 'widened', prior, applied, restoredAt: null, pending })
+  })
+}
+
+for (const [settings, problem] of [
+  [applied, 'still holds sandbox, approvalPolicy, approvalsReviewer'],
+  [{ ...prior, approvalPolicy: applied.approvalPolicy }, 'still holds approvalPolicy'],
+  [{ ...prior, sandbox: { type: 'locked' } }, 'settings could not be read (unrecognised sandbox.type "locked")'],
+] as const) {
+  test(`send checks a dropped widening when the thread ${problem}`, async t => {
+    const { codex, id, worktree, brief } = await widened(t)
+    codex.write({ ...idle(worktree), readFails: true })
+    assert.equal(codex.cli('abandon', id).status, 1)
+    assert.equal(codex.cli('abandon', id).status, 0)
+    const dropped = onlyRecord(codex.state)
+    codex.write({ ...idle(worktree), settings: { ...settings, activePermissionProfile: null }, queueLost: true })
+    const count = codex.calls().length
+    const result = codex.cli('send', brief, '--target', THREAD)
+    const refused = records(codex.state).find(record => record.id !== id)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `claude-errands: thread thread-a refused job ${refused?.id} because dropped job ${id} ${problem}. Set these settings by hand in thread thread-a. ${JSON.stringify(prior)}\n`])
+    assert.equal(refused?.delivery, 'refused')
+    assert.deepEqual(codex.calls().slice(count).filter(call => call.method !== 'thread/read'), [read])
+    codex.write({ ...idle(worktree), queueLost: true })
+    const retry = codex.cli('send', brief, '--target', THREAD)
+    assert.deepEqual([retry.status, retry.stderr], [0, 'Settings unchanged. No Claude permission mode is known for this send.\n'])
+    assert.equal(codex.calls().at(-1)?.method, 'thread/queue/add')
+    assert.deepEqual(records(codex.state).find(record => record.id === id), dropped)
+  })
+}
+
+for (const method of ['thread/resume', 'thread/settings/update']) {
+  test(`abandon settles during ${method} and prevents queueing`, async t => {
+    const { worktree, brief } = repoWithBrief(t)
+    const codex = await startDaemon(t, { ...idle(worktree), hold: [method] })
+    const held = codex.held()
+    const sending = codex.startSend(brief, applied)
+    const [request] = await held
+    assert.equal(request, method)
+    const { id } = onlyRecord(codex.state)
+    const abandoning = codex.startCli('abandon', id)
+    const deadline = AbortSignal.timeout(10_000)
+    while (onlyRecord(codex.state).outcome === null) await pause(10, undefined, { signal: deadline })
+    codex.write(idle(worktree))
+    codex.release(method)
+    const [send, abandon] = await Promise.all([sending, abandoning])
+    assert.deepEqual(send, { status: 1, stdout: '', stderr: `thread thread-a job ${id} was abandoned before it was queued\n` })
+    assert.deepEqual(abandon, { status: 0, stdout: `Job ${id} abandoned; worktree ${worktree} is free. The agent was not stopped.\n`, stderr: '' })
+    assert.deepEqual(settingsCalls(codex), method === 'thread/resume' ? [read] : [read, update(applied), read, update(prior)])
+    assert.deepEqual(codex.calls().filter(call => call.method === 'thread/queue/add'), [])
+    const { settings, outcome } = onlyRecord(codex.state)
+    assert.equal(outcome?.kind, 'abandoned')
+    if (method === 'thread/resume') assert.equal(settings.kind, 'unchanged')
+    else {
+      assert.equal(settings.kind, 'widened')
+      assert.equal(typeof settings.restoredAt, 'string')
+    }
+  })
+}
+
+test('wait with a snapshot taken before widening restores settings after completion', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, { ...idle(worktree), hold: ['thread/resume'] })
+  const reading = codex.held()
+  const sending = codex.startSend(brief, applied)
+  assert.equal((await reading)[0], 'thread/resume')
+  const { id } = onlyRecord(codex.state)
+  codex.write({ ...idle(worktree), hold: ['thread/queue/list'] })
+  const polling = codex.held()
+  const waiting = codex.startCli('wait', id)
+  assert.equal((await polling)[0], 'thread/queue/list')
+  codex.release('thread/resume')
+  assert.equal((await sending).status, 0)
+  codex.write(holding({ ...idle(worktree), turns: [turnFor(id, 'completed')] }))
+  codex.release('thread/queue/list')
+  const result = await waiting
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+  const { settings, outcome } = onlyRecord(codex.state)
+  assert.equal(outcome?.kind, 'completed')
+  assert.equal(settings.kind, 'widened')
+  assert.equal(typeof settings.restoredAt, 'string')
+})
+
+test('a widening reply with both result and error triggers an immediate restore', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const frame = { id: 2, result: {}, error: { code: -32600, message: 'x' } }
+  const codex = await startDaemon(t, { ...idle(worktree), updateReply: { index: 1, frame } })
+  const result = codex.send(brief, applied)
+  const { id, settings, delivery } = onlyRecord(codex.state)
+  assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
+  assert.deepEqual([result.status, delivery, result.stderr], [1, 'refused', `thread thread-a refused job ${id} because daemon thread/settings/update sent an invalid reply ${JSON.stringify(frame)}\n`])
+  assert.equal(settings.kind, 'widened')
+  assert.deepEqual(settings, { kind: 'widened', prior, applied, restoredAt: new Date(String(settings.restoredAt)).toISOString() })
+})
+
+const SESSION = '0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e'
+const RECORD_MODE = join(import.meta.dirname, '..', 'src', 'record-mode.ts')
+
+// The PreToolUse hook entry records the mode as Claude Code would run it: this test process stands in for Claude, the parent of
+// both the hook and the send that reads it.
+const recordModeAs = (t: TestContext, state: string, mode: string, cwd: string): Record<string, string> => {
+  const hook = spawnSync(process.execPath, [RECORD_MODE], {
+    input: JSON.stringify({ session_id: SESSION, permission_mode: mode, cwd }), env: { ...process.env, XDG_STATE_HOME: state }, encoding: 'utf8',
+  })
+  assert.deepEqual([hook.status, hook.stderr], [0, ''])
+  return { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_CONFIG_DIR: temp(t) }
+}
+
+test("a send widens the thread by the mode Claude's hook recorded: dontAsk's never, with the thread's writable roots as they are", async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const launch: JobSettings = {
+    sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+    approvalPolicy: 'on-request', approvalsReviewer: 'user',
+  }
+  const codex = await startDaemon(t, { ...idle(worktree), settings: { ...launch, activePermissionProfile: null } })
+  const result = codex.cliWith(recordModeAs(t, codex.state, 'dontAsk', worktree), 'send', brief, '--target', THREAD)
+  const job: JobSettings = { sandbox: launch.sandbox, approvalPolicy: 'never', approvalsReviewer: 'user' }
+  const { id } = onlyRecord(codex.state)
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, `${id}\n`, `Settings widened from ${JSON.stringify(launch)} to ${JSON.stringify(job)}.\n`])
+  assert.deepEqual(settingsCalls(codex), [read, update(job)])
+})
+
+test('a send from a session in plan mode is refused before anything is recorded or reaches the daemon', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, idle(worktree))
+  const result = codex.cliWith(recordModeAs(t, codex.state, 'plan', worktree), 'send', brief, '--target', THREAD)
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', 'claude-errands: Claude is in plan mode, so send hands no work to an agent. Leave plan mode, then send again.\n'])
+  assert.equal(existsSync(join(codex.state, 'claude-errands', 'jobs')), false)
+  assert.deepEqual(existsSync(join(codex.state, 'state.json.calls')) ? codex.calls() : [], [])
 })

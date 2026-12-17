@@ -1,20 +1,22 @@
 // ABOUTME: Tests the job store against a temporary state directory and real git worktrees:
 // ABOUTME: records round-trip, the one-open-job-per-worktree lookup, workspace checks before and after a job, the remembered target.
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { beforeEach, test } from 'node:test'
-import { canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job } from '../src/job.ts'
+import { canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
 
 const temp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-job-')))
 beforeEach(() => { process.env.XDG_STATE_HOME = temp() })
 
-const job = (overrides: Partial<Job> = {}): Job => ({
+const job = (overrides: Partial<WrittenJob> = {}): WrittenJob => ({
   id: 'relay-1', transport: 'codex', target: 'thread-a', message: 'Read /state/relay-1.brief.md in full.', briefPath: '/briefs/a.md', briefCopy: '/state/relay-1.brief.md', workspace: { kind: 'existing' },
   worktree: '/work/tree', branch: 'main', baseline: { baseCommit: 'abc', dirty: {} }, allowedPaths: ['src/**'],
-  sessionId: 'test-session', sentAt: '2026-10-01T00:00:00.000Z', delivery: 'sent', outcome: null, ...overrides,
+  settings: { kind: 'unchanged', reason: 'No mode.' }, sessionId: 'test-session', sentAt: '2026-10-01T00:00:00.000Z', delivery: 'sent', outcome: null, ...overrides,
 })
 const repoOn = (branch: string): string => {
   const dir = temp()
@@ -31,7 +33,7 @@ test('an unknown job is an error naming the directory', () => {
   assert.throws(() => loadJob('relay-missing'), { message: `no job record relay-missing in ${stateDir()}/jobs` })
 })
 test('the open job for a worktree is the one without an outcome', () => {
-  saveJob(job({ id: 'relay-old', outcome: { kind: 'done', finalMessage: 'RESULT: done', error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' } }))
+  saveJob(job({ id: 'relay-old', outcome: { kind: 'completed', finalMessage: 'Did it.', error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' } }))
   assert.equal(openJobFor('/work/tree'), undefined)
   saveJob(job({ id: 'relay-new' }))
   assert.equal(openJobFor('/work/tree')?.id, 'relay-new')
@@ -64,17 +66,28 @@ test('a subdirectory of a repository is rejected as a worktree', () => {
   assert.throws(() => canonicalWorktree(brief(join(dir, 'pkg'), 'main')), { message: `worktree "${dir}/pkg" is inside the repository at "${dir}"; the brief's worktree must be the repository root` })
 })
 test('a stored outcome is never replaced', () => {
-  const outcome = { kind: 'done' as const, finalMessage: 'RESULT: done', error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' }
+  const outcome = { kind: 'completed' as const, finalMessage: 'Did it.', error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' }
   saveJob(job({ id: 'relay-settled', outcome }))
-  const later = { ...outcome, kind: 'question' as const, capturedAt: '2026-10-01T00:05:00.000Z' }
+  const later = { ...outcome, kind: 'failed' as const, capturedAt: '2026-10-01T00:05:00.000Z' }
   assert.equal(settleJob('relay-settled', later, 'sent'), false)
   assert.deepEqual(loadJob('relay-settled').outcome, outcome)
 })
 test('the first outcome for an open job is stored', () => {
   saveJob(job({ id: 'relay-open' }))
-  const outcome = { kind: 'done' as const, finalMessage: 'RESULT: done', error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' }
+  const outcome = { kind: 'completed' as const, finalMessage: 'Did it.', error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' }
   assert.equal(settleJob('relay-open', outcome, 'sent'), true)
   assert.deepEqual(loadJob('relay-open').outcome, outcome)
+})
+test('wait prints the stored done outcome and change report verbatim', () => {
+  const { settings: _, ...record } = job({ id: 'relay-12345678-abcd-4567-89ab-0123456789ab' })
+  const outcome = {
+    kind: 'done', finalMessage: 'Did it.', error: null, capturedAt: '2026-10-01T00:00:00.000Z',
+    changes: { commits: ['abc1234 add notes'], outsideAllowList: ['notes.txt'], modifiedBefore: ['draft.txt'], uncommitted: true },
+  }
+  mkdirSync(join(stateDir(), 'jobs'), { recursive: true })
+  writeFileSync(join(stateDir(), 'jobs', `${record.id}.json`), JSON.stringify({ ...record, outcome }))
+  const result = execFileSync(process.execPath, ['src/cli.ts', 'wait', record.id], { encoding: 'utf8' })
+  assert.equal(result, 'Job: relay-12345678-abcd-4567-89ab-0123456789ab\nOutcome: done\nFinal answer:\nDid it.\nCommits:\n  abc1234 add notes\nOutside allow-list:\n  notes.txt\nModified before this job:\n  draft.txt\nUncommitted changes: yes\n')
 })
 test('a worktree can be claimed once until its job settles', () => {
   const dir = repoOn('main')
@@ -274,4 +287,53 @@ test('a created worktree of the job repository with unrelated history does not d
   execFileSync('git', ['-C', worktree, '-c', 'user.name=alice', '-c', 'user.email=alice@example.com', 'commit', '-q', '-m', 'unrelated'])
   const created = createdJob(repo, worktree)
   assert.deepEqual(createdWorktreeProblems(created), [`worktree ${worktree} does not descend from the base commit ${created.baseline.baseCommit}`])
+})
+
+test('two operations on one thread take turns and a failed operation releases it', async () => {
+  const { withSettingsLock } = await import('../src/job.ts')
+  const steps: string[] = []
+  const first = withSettingsLock('thread-a', 'first', async () => {
+    steps.push('enter')
+    await new Promise(resolve => setTimeout(resolve, 80))
+    steps.push('exit')
+    throw new Error('test failure')
+  })
+  const next = withSettingsLock('thread-a', 'second', async () => { steps.push('second') })
+  await assert.rejects(first, { message: 'test failure' })
+  await next
+  assert.deepEqual(steps, ['enter', 'exit', 'second'])
+})
+
+const recordLock = (id: string) => join(stateDir(), 'locks', `job-${createHash('sha256').update(id).digest('hex')}`)
+
+test('delivery waits for the job lock and preserves the other process settings', async () => {
+  const { id } = job()
+  saveJob(job())
+  const writer = spawn(process.execPath, ['test/job-lock-holder.ts', recordLock(id), id])
+  const exit = once(writer, 'exit')
+  const [signal] = await once(writer.stdout, 'data')
+  assert.equal(String(signal), 'ready\n')
+  recordDelivery(id, 'unknown')
+  assert.deepEqual(await exit, [0, null])
+  assert.deepEqual(loadJob(id), job({ delivery: 'unknown', settings: { kind: 'unchanged', reason: 'Busy.' } }))
+})
+
+test('a job writer takes over a dead process lock', () => {
+  const { id } = job()
+  saveJob(job())
+  const lock = recordLock(id)
+  mkdirSync(lock, { recursive: true })
+  const pid = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }).trim()
+  writeFileSync(join(lock, `${pid}-writer`), id)
+  recordDelivery(id, 'unknown')
+  assert.deepEqual(readdirSync(lock), [])
+  assert.deepEqual(loadJob(id), job({ delivery: 'unknown' }))
+})
+
+test('atomic writes leave a shared partial path untouched', () => {
+  saveJob(job())
+  const partial = join(stateDir(), 'jobs', 'relay-1.json.partial')
+  writeFileSync(partial, 'reserved')
+  recordDelivery('relay-1', 'unknown')
+  assert.equal(readFileSync(partial, 'utf8'), 'reserved')
 })
