@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlin
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { beforeEach, test } from 'node:test'
-import { canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
+import { blockedGitDir, canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
 
 const temp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-job-')))
 beforeEach(() => { process.env.XDG_STATE_HOME = temp() })
@@ -27,6 +27,27 @@ const repoOn = (branch: string): string => {
   return dir
 }
 const brief = (worktree: string, branch: string) => ({ kind: 'existing' as const, worktree, branch })
+
+test('the agent can write the common git directory only inside a writable root and outside its .git', () => {
+  const parent = temp()
+  const repo = join(parent, 'repo')
+  const git = join(repo, '.git')
+  mkdirSync(git, { recursive: true })
+  const other = temp()
+  const alias = join(other, 'alias')
+  symlinkSync(parent, alias)
+  const sandbox = { type: 'workspaceWrite' as const, writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  assert.equal(blockedGitDir(repo, sandbox, git), git)
+  assert.equal(blockedGitDir(parent, sandbox, git), undefined)
+  assert.equal(blockedGitDir(other, sandbox, git), git)
+  assert.equal(blockedGitDir(other, { type: 'dangerFullAccess' }, git), undefined)
+  assert.equal(blockedGitDir(parent, { type: 'readOnly', networkAccess: false }, git), git)
+  assert.equal(blockedGitDir(other, { ...sandbox, writableRoots: [parent] }, git), undefined)
+  assert.equal(blockedGitDir(other, { ...sandbox, writableRoots: [repo] }, git), git)
+  assert.equal(blockedGitDir(alias, sandbox, git), undefined)
+  assert.equal(blockedGitDir(repo, sandbox, join(alias, 'repo', '.git')), git)
+  assert.equal(blockedGitDir(repo, undefined, git), undefined)
+})
 
 test('a saved job loads back equal', () => { saveJob(job()); assert.deepEqual(loadJob('relay-1'), job()) })
 test('an unknown job is an error naming the directory', () => {
@@ -98,6 +119,27 @@ test('a worktree can be claimed once until its job settles', () => {
   assert.equal(claimWorktree(dir, 'relay-second'), 'relay-first')
   settleJob('relay-first', { kind: 'abandoned', finalMessage: null, error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' }, 'unknown')
   assert.equal(claimWorktree(dir, 'relay-second'), undefined)
+})
+test('of ten sends claiming at once a worktree whose holder has released it, one takes it and the others find it held by that one', async () => {
+  for (let round = 0; round < 3; round++) {
+    const worktree = `/work/tree-${round}`
+    saveJob(job({ id: `relay-released-${round}`, worktree }))
+    assert.equal(claimWorktree(worktree, `relay-released-${round}`), undefined)
+    settleJob(`relay-released-${round}`, { kind: 'abandoned', finalMessage: null, error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' }, 'unknown')
+    const at = String(Date.now() + 1000)
+    const racers = Array.from({ length: 10 }, (_, i) => {
+      const racer = spawn(process.execPath, ['test/worktree-claimer.ts', worktree, `relay-${round}-${i}`, at])
+      let output = ''
+      racer.stdout.on('data', chunk => { output += chunk })
+      racer.stderr.on('data', chunk => { output += chunk })
+      return once(racer, 'close').then(([code]) => `${code} ${output.trim()}`)
+    })
+    const results = await Promise.all(racers)
+    const winners = results.filter(result => result.startsWith('0 claimed '))
+    assert.equal(winners.length, 1, results.join('\n'))
+    const winner = winners[0]!.slice('0 claimed '.length)
+    assert.deepEqual(results.filter(result => result !== winners[0]), Array(9).fill(`0 held ${winner}`))
+  }
 })
 test('a lock whose job record is gone is stale', () => {
   const dir = repoOn('main')

@@ -46,14 +46,15 @@ claude-errands/
   .claude-plugin/plugin.json
   skills/brief/SKILL.md      how to write a brief, with the template
   skills/send/SKILL.md       how to send, wait, and act on each outcome
-  src/cli.ts                 argument parsing, subcommands: send, wait, targets, nearby, abandon, setup-pi
+  src/cli.ts                 argument parsing, subcommands: send, wait, targets, nearby, abandon, drain, setup-pi
   src/brief.ts               parse a brief file into a Brief, or reject it
   src/transport.ts           the Transport interface and TurnState type
   src/codex.ts               Codex implementation of Transport
   src/daemon.ts              client for the Codex daemon socket
   src/agents.ts              pi and omp implementation of Transport, through their extension sockets and agent-jobs/
   pi/claude-errands.ts       extension pi and omp load: answers hello and send on a socket in live/, runs queued jobs
-  src/job.ts                 job records and the remembered target
+  src/job.ts                 job records, the queue of jobs sent with --after, and the remembered target
+  src/queue.ts               what a queued job does next, and the settings it goes out with
   src/outcome.ts             turn state plus git facts to an Outcome
   src/changes.ts             files changed since the job's base commit, checked against the allow-list
   test/e2e.ts                end-to-end run against a real daemon
@@ -236,13 +237,44 @@ A failed `send` does not prove the daemon rejected the job: the response can be 
 
 A thread found closed (status `notLoaded`) is a refusal, not an unknown delivery: `thread/queue/add` accepts a job for a closed thread, so the `send` path has to look at the status itself. Found before the job is recorded, nothing is written. Found by the transport's read just before the queue call, the job is settled as `abandoned` with delivery state `refused`, which frees its worktree, and `send` exits non-zero with no job id. `notLoaded` is the only status refused: after its TUI exits, codex-cli 0.167.0 keeps the thread loaded and `idle` for about a minute (measured 2026-11-09 on threads with no turns, three runs, 49 to 63 s, the same after `/quit` and `kill -9`), and a job sent to it in that time runs with no pane to answer an approval. The daemon does not report whether a client has the thread open, and a TUI's command line and working directory do not identify its thread (`codex -C <dir>` keeps the launch folder as its process directory), so `send` does not try to tell. `wait`'s approval stop is what surfaces such a job. The status check and `thread/queue/add` are separate calls, so a thread that closes between them still gets a job id; `wait` reports that job as parked at its first poll.
 
-One job per worktree at a time. `send` refuses when another job record for the same canonical worktree path has no captured outcome, naming that job. Two jobs editing one worktree cannot be told apart by git, so claude-errands does not allow it. `abandon <jobId>` marks a job's outcome as abandoned so the worktree can be used again; it does not stop the agent.
+One job per worktree at a time. `send` refuses when another job record for the same canonical worktree path has no captured outcome, naming that job. Two jobs editing one worktree cannot be told apart by git, so claude-errands does not allow it. Claims of one worktree take turns under a `locks/worktree-<hash>/` directory lock, so of two or more sends that find the holder's job settled, one takes the worktree and the rest find it held. `abandon <jobId>` marks a job's outcome as abandoned so the worktree can be used again; it does not stop the agent.
 
 Job ids are `errand-<uuid>`.
+
+### Queued jobs
+
+`send <brief> --after <jobId>` records a job to go out once the job before it ends clean, so Claude can hand an agent its later parts at the split instead of waiting on each turn. It writes a queued record and an empty `queue/<jobId>` file, and prints the id.
+
+A stored record is one of two kinds, told apart by `delivery`. A queued record holds the target of the job before, the brief paths, the Claude session id, `after`, `queuedAt`, the Claude pid, Claude's access at queue time (a mode and `networkAllowed`, or the reason it had none) and an outcome. It holds no worktree, branch, baseline, message or settings. A sent record has the fields above. Every reader narrows on `delivery` before it reads a worktree or settings, so `openJobFor`, the worktree claim and the settings scans never see a queued job. Records written before queued jobs existed are all sent records.
+
+Queue time runs `parseBrief` only. The workspace check, `liveCwd`, `threadRefusal`, `openJobFor`, the worktree claim and the baseline run when the job goes out, because the job before may be the one that creates the worktree.
+
+`drain` sends queued jobs. It lists `queue/`, not `jobs/`, and takes an entry only when the record's Claude pid is an ancestor of the drain process that started no later than the record's `queuedAt`: the mod's `$.process.run` child has the Claude process as its parent, and a process that took the pid of an exited Claude does not take that Claude's jobs. `ps` prints start times to the second, read under `LC_ALL=C TZ=UTC`, so only a later second counts as later; the count `drain` prints leaves out the jobs it does not take. `send --after` takes that pid from the session's newest mode record at any age, and refuses when there is no record or the pid is not an ancestor of the send. `drain` removes an entry whose record already left `queued`, in a run that ended before it removed the entry. For each job it takes:
+
+1. When the job before went out and has no outcome, one poll. `ended` and `dropped` settle it through `wait`'s own steps: restore the settings, capture, `settleJob`, where an outcome stored meanwhile wins. `interrupted` and `lost` stay with `wait`, since one run cannot apply their 5-second and 3-poll rules. A poll that fails leaves the queued job for the next drain, with the error on stderr.
+2. `nextStep(predecessor)` in `queue.ts`: `wait` while the job before has no outcome; `send` when it ended `completed` with nothing outside its allow-list; `cancel` with the error otherwise, which settles the queued job `abandoned`.
+3. Claude's newest mode record names `plan`: the job stays queued, as `send` refuses in plan mode.
+4. Promotion. The slow checks run first. Then `updateJob` replaces the queued record with the whole `sending` record in one write, only while the record still waits in the queue, and the drain that loses that compare-and-set stops there. The claim, `transport.send` and the delivery record are `send`'s own code. A check that fails before that write settles the queued job `abandoned` with the error, so `wait` prints it; nobody reads `drain`'s stderr. A claim that throws, such as on a lock file that names no job, settles the sent record `refused` with the error, in `send` too. The queue entry goes after the delivery; the next drain removes an entry that a failed delivery leaves behind.
+
+A queued job settled before it went out keeps delivery `queued` with an outcome, so a sent record always has the fields a sent job needs. `drain` skips a job whose `after` was in `queue/` when the run began, so a job settled or sent in one run moves the job behind it in the next run. A cancel takes one drain per job down the list.
+
+The settings of a job `drain` sends come from `queuedAccess` in `queue.ts`. It uses `decideAccess` with the mode stored at queue time only when the session's newest mode record, at any age, names that mode for the Claude process that queued the job. Otherwise the job keeps the thread's settings, with one reason: no mode known at queue time, the record gone, the record for another process, or the mode changed. The 60-second window `send` applies does not fit here: the job goes out minutes or hours after Claude last ran a Bash command.
+
+`drain` prints `{"queued": <count>}`: this Claude's jobs still queued. The mod runs it after each timed `nearby` check, awaited, with a 120-second limit, since settling a job and taking the baseline of a large folder can take over 10 seconds. The mod logs each failed drain once with `$.ui.log` and counts it as none queued. While the count is above zero, the next check comes in 5 seconds.
 
 `send` without `--target` uses the remembered target, which is written only after a thread takes the job, so a target `send` refuses with `--target` is not remembered. A remembered target whose thread later closes stays remembered, and `send` refuses it until `--target` names a live thread. With no remembered target it fails and prints the `targets` listing, so Claude can ask the person which thread to use. With `CLAUDE_CODE_SESSION_ID` unset, `--target` is required every time.
 
 claude-errands cannot tell whether another session owns a thread. Choosing the target explicitly once per Claude session is the guard.
+
+### Edit reminder
+
+The footer mod, `hooks/register.tsx`, runs `nearby <project root> --session <Claude session id>` in its watch loop and keeps the last check in the `agentsNearby` state atom. Beside the watch loop, a `tool.call` hook on Edit, Write and NotebookEdit lets the tool run first. It returns the result unchanged unless the model made the call in the main conversation (`next.origin.plugin` is `engine`: a plugin's own `$.tool.call` gets no context to the model), the edit succeeded, and it touched a project file: one under `$.session.root()` with no name below the root that starts with a dot.
+
+`nearby --session` gives each idle session `jobs: {open, last}`, and `null` to a busy one. It reads the job records only when it lists an idle session, once per run. A record counts for a listed session when its target is that session's id and it either waits in the queue under a Claude pid that `drain`'s ancestor rule matches, or went out with the `--session` id as its `sessionId`. `open` counts the waiting queued records and the sent records with no outcome; `last` is the id of the newest by `sentAt` or `queuedAt`.
+
+A second atom, `reminded`, maps each target id to the `jobs.last` of its last reminder. A session is due when open and idle, with `jobs.open` 0, and `reminded` has no key for it or holds another `last`. When the stored check names a due session, the hook runs one fresh check with an 8-second limit. It runs no `drain` after it and does not move the watch loop's next check. It records a fresh check that succeeds through the `record` function the watch loop uses, so notifications and Claude's note follow it as they follow a timed check. It then works out the due sessions again from the recorded state and claims them inside one `update` of `reminded`. Nothing but `/clear` removes an id from `reminded`, so a session that a check left out, or that closed and opened again, is not reminded again at the same `last`. `update` runs its change again on a conflict, so two edits at once claim each session once. A fresh run of `nearby` that fails or runs out of time goes to `$.ui.log` and changes neither atom. The hook records a fresh check in which one agent's check failed like any other. Only the other agent's sessions can then be due, so while that agent's check keeps failing, later edits run no check. `/clear` empties `reminded`.
+
+The mod keeps `agentsNearby` under the shape tag `jobs-from-claude`. Plugin state outlives a reload, and a check stored in an earlier shape, whose idle sessions carry no `jobs`, then reads as no check yet.
 
 ### Outcome
 

@@ -1,7 +1,7 @@
 // ABOUTME: Reports how the turn ended and what changed in the job's worktree.
 // ABOUTME: A completed turn without a valid worktree it was to create ends as no-worktree.
 import { reportChanges } from './changes.ts'
-import { createdWorktreeProblems, type StoredJob, type Outcome } from './job.ts'
+import { createdWorktreeProblems, type SentJob, type Outcome } from './job.ts'
 import type { EndedTurn } from './transport.ts'
 
 export type OutcomeKind = 'completed' | 'failed' | 'no-worktree'
@@ -10,7 +10,7 @@ export const classify = (turn: EndedTurn): EndedTurn['status'] => turn.status
 
 // A worktree the agent was to create is checked first: without it there is nothing to report changes from. A failed
 // turn still ends failed, with its error ahead of the failed checks.
-export const captureOutcome = (job: StoredJob, turn: EndedTurn): Outcome => {
+export const captureOutcome = (job: SentJob, turn: EndedTurn): Outcome => {
   const capturedAt = new Date().toISOString()
   const runFacts = { ...(turn.userIntervened === true ? { userIntervened: true as const } : {}), ...(turn.resumedAfterRestart === true ? { resumedAfterRestart: true as const } : {}) }
   const problems = createdWorktreeProblems(job)

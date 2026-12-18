@@ -1,13 +1,16 @@
 // ABOUTME: Polls `cli.ts nearby` for live Codex, pi and omp sessions working in or below this session's directory,
-// ABOUTME: shows them at the right of the prompt footer, notifies when one waits for approval, and asks Claude to plan the split.
+// ABOUTME: shows them at the right of the prompt footer, notifies when one waits for approval, asks Claude to plan the split, and
+// ABOUTME: after Claude edits a project file reminds it to send an idle session with no job from it the next part.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
 
 import type { Agent, AgentSession, AgentsNearby, Check, CheckResult, LineSegment, NearbySession } from '../types'
 import { AGENTS, drawLine } from './line'
 
-const nearby = atom({ plugin: 'claude-errands', key: 'agentsNearby' } as const, { kind: 'unpolled' })
+// The shape names what changed last: idle sessions carry this Claude session's jobs to them.
+const nearby = atom({ plugin: 'claude-errands', key: 'agentsNearby' } as const, { kind: 'unpolled' }, { shape: 'jobs-from-claude' })
 const told = atom({ plugin: 'claude-errands', key: 'agentsTold' } as const, null)
+const reminded = atom({ plugin: 'claude-errands', key: 'reminded' } as const, {})
 
 // The footer's order of agents, and the send target each lists its sessions under: pi and omp ids carry a prefix.
 const AGENT_ORDER: readonly Agent[] = ['codex', 'pi', 'omp']
@@ -32,6 +35,11 @@ const FOUND_MS = 60_000
 // While a session is busy the footer's status and elapsed time follow its turn closely.
 const BUSY_MS = 5_000
 const RUN_TIMEOUT_MS = 20_000
+// The check before a reminder holds back the result of Claude's edit, so it is cut off sooner than the watch loop's.
+const REMIND_TIMEOUT_MS = 8_000
+// A drain may settle the job before a queued one, then take a baseline of the worktree before it sends that one: over 10 s in a
+// large folder.
+const DRAIN_TIMEOUT_MS = 120_000
 // Characters that end a line or draw nothing: controls (C0, DEL, C1), format characters, U+2028 and U+2029.
 const INVISIBLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
 const LABEL_MAX = 40
@@ -41,6 +49,7 @@ const FOOTER_FAILURE_MAX = 80
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    void recordLoaded($)
     void watch($)
 
     return next(e)
@@ -103,9 +112,24 @@ export const register: Register = on => {
     return result
   })
 
-  // After /clear or a compaction of the main conversation Claude no longer has the note, so it is given again.
+  // After Claude's own edit of a project file, a line after the edit's result asks it to send each idle session with no job from
+  // it the next part. The edit runs whatever comes of this. An edit by a subagent, which cannot send, another plugin's own call of
+  // the tool, whose added lines Claude never reads, and one that was refused or failed bring no reminder.
+  on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
+    const ran = await next(e)
+    if (e.agentId !== undefined || next.origin.plugin !== 'engine' || ran.deny !== undefined || ran.isError === true) return ran
+    if (!isProjectFile(await $.session.root(), e.tool === 'NotebookEdit' ? e.notebook_path : e.file_path)) return ran
+    const reminders = await remind($)
+    return reminders.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...reminders] }
+  })
+
+  // After /clear or a compaction of the main conversation Claude no longer has the note, so it is given again. After /clear it
+  // no longer has its reminders either.
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') await update($, told, () => null)
+    if (e.reason === 'clear') {
+      await update($, told, () => null)
+      await update($, reminded, () => ({}))
+    }
     return next(e)
   })
   on('session.compact', async ($, e, next) => {
@@ -115,12 +139,31 @@ export const register: Register = on => {
   })
 }
 
-async function watch($: EngineInterface) {
-  const found = await poll($)
-  $.clock.after(nextCheckMs(found), () => void watch($))
+// Runs cli.ts loaded, which records this plugin folder's version and git commit under Claude's pid, so a shell can tell which copy
+// of the mod a running Claude Code loaded. A failure is logged; the footer works without the record.
+async function recordLoaded($: EngineInterface) {
+  const failed = await $.process
+    .run(['node', `${$.plugin.root}/src/cli.ts`, 'loaded'], { cwd: $.plugin.root, timeoutMs: RUN_TIMEOUT_MS })
+    .then(
+      (ran: ProcessRunResult) => {
+        if (ran.exitCode === 0) return null
+        const firstLine = ran.stderr.split('\n')[0]?.trim()
+        return firstLine ? withoutPrefix(firstLine) : `cli.ts loaded exited ${ran.exitCode} with nothing on stderr`
+      },
+      (error: unknown) => withoutPrefix(message(error)),
+    )
+  if (failed !== null) $.ui.log(`claude-errands: could not record the loaded copy: ${failed}`)
 }
 
-function nextCheckMs(found: AgentsNearby): number {
+async function watch($: EngineInterface) {
+  const found = await poll($)
+  const queued = await drain($)
+  $.clock.after(nextCheckMs(found, queued), () => void watch($))
+}
+
+function nextCheckMs(found: AgentsNearby, queued: number): number {
+  // A queued job goes out within one short check of the job before it ending.
+  if (queued > 0) return BUSY_MS
   const sessions = openSessions(found)
   if (sessions.some(session => session.status !== 'idle')) return BUSY_MS
   if (found.kind === 'checked' && sessions.length === 0 && failedChecks(found).length === 0) return SEARCH_MS
@@ -128,27 +171,35 @@ function nextCheckMs(found: AgentsNearby): number {
 }
 
 async function poll($: EngineInterface): Promise<AgentsNearby> {
-  const found = await check($).catch((error: unknown): Found => ({ kind: 'failed', reason: withoutPrefix(message(error)) }))
+  const found = await check($, RUN_TIMEOUT_MS).catch((error: unknown): Found => ({ kind: 'failed', reason: withoutPrefix(message(error)) }))
   const now = await $.clock.now()
-  const after = (previous: AgentsNearby): AgentsNearby =>
-    found.kind === 'failed'
-      ? found
-      : {
-          kind: 'checked',
-          codex: tracked(found.codex, previous.kind === 'checked' ? previous.codex : null, now),
-          piOmp: tracked(found.piOmp, previous.kind === 'checked' ? previous.piOmp : null, now),
-        }
+  return (await record($, found, now)) ?? afterCheck(found, { kind: 'unpolled' }, now)
+}
+
+// The state after a check that found `found`. A busy session keeps from previous, the state before, when a check first saw it busy.
+function afterCheck(found: Found, previous: AgentsNearby, now: number): AgentsNearby {
+  return found.kind === 'failed'
+    ? found
+    : {
+        kind: 'checked',
+        codex: tracked(found.codex, previous.kind === 'checked' ? previous.codex : null, now),
+        piOmp: tracked(found.piOmp, previous.kind === 'checked' ? previous.piOmp : null, now),
+      }
+}
+
+// Records what a check found and notifies of the sessions that started waiting for approval; null when it could not be recorded.
+async function record($: EngineInterface, found: Found, now: number): Promise<AgentsNearby | null> {
   // Compared with the value this write replaces, as update hands it to the change on every try.
   let waiting: Labelled[] = []
   const recorded = await update($, nearby, previous => {
-    const next = after(previous)
+    const next = afterCheck(found, previous, now)
     waiting = newlyWaiting(previous, next)
     return next
   }).catch((error: unknown) => {
     $.ui.log(`claude-errands: could not record the agent check: ${withoutPrefix(message(error))}`)
     return null
   })
-  if (recorded === null) return after({ kind: 'unpolled' })
+  if (recorded === null) return null
   for (const agent of AGENT_ORDER) {
     const own = waiting.filter(({ session }) => session.agent === agent)
     if (own.length > 0) await notifyWaiting($, agent, own)
@@ -177,15 +228,93 @@ async function notifyWaiting($: EngineInterface, agent: Agent, waiting: Labelled
   if (sent === null || !sent.isSent) $.ui.toast(`claude-errands: ${title}: ${body}`)
 }
 
+// Runs cli.ts drain, which sends each of this Claude's queued jobs once the job before it ends completed and clean, and returns
+// how many it still holds. A failed drain is logged and counts none, so the checks keep their pace.
+async function drain($: EngineInterface): Promise<number> {
+  const drained = await $.process
+    .run(['node', `${$.plugin.root}/src/cli.ts`, 'drain'], { cwd: $.plugin.root, timeoutMs: DRAIN_TIMEOUT_MS })
+    .then(parseDrain, (error: unknown) => ({ failed: withoutPrefix(message(error)) }))
+  if (typeof drained === 'number') return drained
+  $.ui.log(`claude-errands: drain failed: ${drained.failed}`)
+  return 0
+}
+
+// cli.ts drain's `{"queued": <count>}`, or why it printed something else.
+function parseDrain(ran: ProcessRunResult): number | { failed: string } {
+  if (ran.exitCode !== 0) {
+    const firstLine = ran.stderr.split('\n')[0]?.trim()
+    return { failed: firstLine ? withoutPrefix(firstLine) : `cli.ts drain exited ${ran.exitCode} with nothing on stderr` }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(ran.stdout)
+  } catch {
+    return { failed: `cli.ts drain printed something other than JSON: ${JSON.stringify(ran.stdout.slice(0, 80))}` }
+  }
+  const queued = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) && Object.keys(parsed).length === 1 && 'queued' in parsed
+    ? parsed.queued
+    : undefined
+  if (typeof queued !== 'number' || !Number.isSafeInteger(queued) || queued < 0) {
+    return { failed: `cli.ts drain printed ${JSON.stringify(ran.stdout.trim().slice(0, 80))}, not {"queued": <count>}` }
+  }
+  return queued
+}
+
+// A file Claude builds the project in: under the project root, with no folder or file name below it that starts with a dot, as
+// .cs/, .claude/ and .git/ do. The file tools take absolute paths.
+function isProjectFile(root: string, path: string): boolean {
+  const prefix = root.endsWith('/') ? root : `${root}/`
+  return path.startsWith(prefix) && path.slice(prefix.length).split('/').every(part => !part.startsWith('.'))
+}
+
+type IdleSession = Extract<NearbySession, { status: 'idle' }>
+
+// The open sessions a reminder is due for: idle, with no open job from this Claude session, and not reminded at their newest one.
+function dueSessions(state: AgentsNearby, given: Record<string, string | null>): IdleSession[] {
+  return openSessions(state).filter((session): session is IdleSession =>
+    session.status === 'idle' && session.jobs.open === 0 && !(Object.hasOwn(given, session.id) && given[session.id] === session.jobs.last))
+}
+
+// The reminders to give beside an edit, one line per due session. A fresh check confirms the sessions due and is recorded as
+// poll records one, a check that failed for one agent included: only the other agent's sessions can then be due. The sessions
+// are claimed in one update, so of edits made at once only one reminds of each. A fresh run of cli.ts nearby that fails
+// reminds of nothing and leaves the footer and Claude's note as they were.
+async function remind($: EngineInterface): Promise<string[]> {
+  if (dueSessions(await read($, nearby), await read($, reminded)).length === 0) return []
+  const found = await check($, REMIND_TIMEOUT_MS).catch((error: unknown): Found => ({ kind: 'failed', reason: withoutPrefix(message(error)) }))
+  if (found.kind === 'failed') {
+    $.ui.log(`claude-errands: no reminder to send an idle session its next part, as the agent check failed: ${found.reason}`)
+    return []
+  }
+  const recorded = await record($, found, await $.clock.now())
+  if (recorded === null) return []
+  // Compared with the value this write replaces, as update hands it to the change on every try.
+  let claimed: IdleSession[] = []
+  const isClaimed = await update($, reminded, previous => {
+    claimed = dueSessions(recorded, previous)
+    return { ...previous, ...Object.fromEntries(claimed.map(session => [session.id, session.jobs.last])) }
+  }).then(
+    () => true,
+    (error: unknown) => {
+      $.ui.log(`claude-errands: could not record a reminder: ${withoutPrefix(message(error))}`)
+      return false
+    },
+  )
+  if (!isClaimed) return []
+  return claimed.map(
+    session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)} is idle with no job from you. Send it the next part with the claude-errands:send skill, or say in one line why there is none.`,
+  )
+}
+
 // What one cli.ts nearby run found, before the mod tracks when each busy session's turn began.
 type CheckFound<A extends Agent> = { kind: 'listed'; sessions: AgentSession<A>[] } | { kind: 'failed'; reason: string }
 type Found = { kind: 'checked'; codex: CheckFound<'codex'>; piOmp: CheckFound<'pi' | 'omp'> } | { kind: 'failed'; reason: string }
 
-async function check($: EngineInterface): Promise<Found> {
+async function check($: EngineInterface, timeoutMs: number): Promise<Found> {
   // The project root, not the shell's directory: a `cd` into a subfolder must not hide sessions here.
   const root = await $.session.root()
   // From the plugin's folder, as the engine's default is wherever Claude's shell stands, a directory that may have been removed.
-  const ran = await $.process.run(['node', `${$.plugin.root}/src/cli.ts`, 'nearby', root], { cwd: $.plugin.root, timeoutMs: RUN_TIMEOUT_MS })
+  const ran = await $.process.run(['node', `${$.plugin.root}/src/cli.ts`, 'nearby', root, '--session', await $.session.id()], { cwd: $.plugin.root, timeoutMs })
   if (ran.exitCode !== 0) {
     const firstLine = ran.stderr.split('\n')[0]?.trim()
     return { kind: 'failed', reason: firstLine ? withoutPrefix(firstLine) : `cli.ts nearby exited ${ran.exitCode} with nothing on stderr` }
@@ -257,11 +386,12 @@ function tracked<A extends Agent>(found: CheckFound<A>, previous: CheckResult<A>
   return {
     kind: 'listed',
     sessions: found.sessions
-      .map(({ status, turnStartedAt, ...session }): NearbySession<A> =>
-        status === 'idle'
-          ? { ...session, status }
-          : { ...session, status, busySince: turnStartedAt === null ? (seen.get(session.id) ?? now) : Date.parse(turnStartedAt) },
-      )
+      .map((session): NearbySession<A> => {
+        const { agent, id, name, cwd, relativeCwd } = session
+        return session.status === 'idle'
+          ? { agent, id, name, cwd, relativeCwd, status: session.status, jobs: session.jobs }
+          : { agent, id, name, cwd, relativeCwd, status: session.status, busySince: session.turnStartedAt === null ? (seen.get(id) ?? now) : Date.parse(session.turnStartedAt) }
+      })
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
   }
 }
@@ -284,8 +414,18 @@ function parseSession(item: unknown): AgentSession | string {
   if (status !== 'idle' && status !== 'working' && status !== 'needsApproval') return `status ${JSON.stringify(status)} is not idle, working or needsApproval`
   if (turnStartedAt !== null && !isIsoTime(turnStartedAt)) return `turnStartedAt ${JSON.stringify(turnStartedAt)} is neither an ISO 8601 time nor null`
   if (status === 'idle' && turnStartedAt !== null) return `turnStartedAt ${JSON.stringify(turnStartedAt)} is set, but the session is idle`
+  const jobs = 'jobs' in item ? item.jobs : undefined
+  if (status !== 'idle') {
+    if (jobs !== null) return `jobs ${JSON.stringify(jobs)} is not null, but the session is ${status}`
+    return { agent, id, name, cwd, relativeCwd, status, turnStartedAt }
+  }
+  if (typeof jobs !== 'object' || jobs === null || Array.isArray(jobs)) return `jobs ${JSON.stringify(jobs)} is not an object, but the session is idle`
+  const open = 'open' in jobs ? jobs.open : undefined
+  const last = 'last' in jobs ? jobs.last : undefined
+  if (typeof open !== 'number' || !Number.isSafeInteger(open) || open < 0) return `jobs.open ${JSON.stringify(open)} is not a count`
+  if (last !== null && typeof last !== 'string') return `jobs.last ${JSON.stringify(last)} is neither a string nor null`
 
-  return { agent, id, name, cwd, relativeCwd, status, turnStartedAt }
+  return { agent, id, name, cwd, relativeCwd, status, turnStartedAt: null, jobs: { open, last } }
 }
 
 function checkOf(agent: Agent): Check {
@@ -406,7 +546,7 @@ async function handOff($: EngineInterface, name: string, sessions: NearbySession
 function planningPrompt(sessions: NearbySession[], task: string): string {
   // Quoted, as in the note, so a directory name holding a newline cannot add a line to the person's prompt.
   const open = sessions.map(session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)}`).join(', ')
-  const plan = 'If the work is too small to split, say so.\n\nOtherwise keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job. Give the order in which you will merge the branches. Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here. Send nothing until I answer.'
+  const plan = 'If the work is too small to split, say so.\n\nOtherwise keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job. Give each agent all of its parts at the split: once I answer, send each agent its first brief and queue the rest behind it with send <brief> --after <previous job id>. Give the order in which you will merge the branches. Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here. Send nothing until I answer.'
   if (task === '') return `Agent sessions open here: ${open}. Look for unfinished work in this conversation, the session notes and open branches. If there is none, say so and ask me with AskUserQuestion what to work on next, offering the likely tasks. ${plan}`
   return `${task}\n\nPlan how we split this task with the agent sessions open here: ${open}. ${plan}`
 }
@@ -481,7 +621,7 @@ function promptText(sessions: NearbySession[]): string {
     'The person keeps these sessions open so you and the agents can split the work.',
     'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here.',
     'Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.',
-    'For each agent, write the brief with the claude-errands:brief skill and send it with the claude-errands:send skill, passing --target <target id> on every send, the id as listed above.',
+    'For each agent, write the brief for each of its parts with the claude-errands:brief skill and send them with the claude-errands:send skill. Give each agent all of its parts at the split: send the first with --target <target id>, the id as listed above, and queue the rest behind it with send <brief> --after <previous job id>.',
     'Choosing the split is the approval for its briefs. Show the person each brief and send it in the same turn without asking again.',
     "Build and check your part while you wait. Check each agent's commits and change report. Check that the parts fit and merge them. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.",
   ].join('\n')

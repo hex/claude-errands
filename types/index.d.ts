@@ -6,22 +6,29 @@ export type Agent = 'codex' | 'pi' | 'omp'
 // The checks cli.ts nearby runs: one asks the Codex daemon, the other every pi and omp session's socket.
 export type Check = 'codex' | 'pi/omp'
 
-// One session as cli.ts nearby lists it. id is the send target: a bare Codex thread id, or pi:<session id> or
-// omp:<session id>. relativeCwd is the cwd relative to the session's directory, symlinks resolved, '.' when equal.
-// status is the session's, whoever started its turn; turnStartedAt is null when idle, and may be when busy.
-export type AgentSession<A extends Agent = Agent> = {
+// This Claude session's jobs to one agent session, as cli.ts nearby counts them for an idle one: open counts the queued ones
+// still waiting and the sent ones with no outcome (sending, sent, unknown); last is the id of the newest one in any state, null
+// for none.
+export type JobsFromClaude = { open: number; last: string | null }
+
+// What cli.ts nearby lists of a session whatever its status. id is the send target: a bare Codex thread id, or pi:<session id>
+// or omp:<session id>. relativeCwd is the cwd relative to the session's directory, symlinks resolved, '.' when equal.
+export type SessionFields<A extends Agent> = {
   agent: A
   id: string
   name: string | null
   cwd: string
   relativeCwd: string
-  status: 'idle' | 'working' | 'needsApproval'
-  turnStartedAt: string | null
 }
 
+// One session as cli.ts nearby lists it. status is the session's, whoever started its turn; turnStartedAt is null when idle,
+// and may be when busy. An idle one has this Claude session's jobs to it; nearby prints null jobs for a busy one.
+export type AgentSession<A extends Agent = Agent> = SessionFields<A> &
+  ({ status: 'idle'; turnStartedAt: null; jobs: JobsFromClaude } | { status: 'working' | 'needsApproval'; turnStartedAt: string | null })
+
 // A session as the mod keeps it: a busy one with when its turn began, in ms since the epoch.
-export type NearbySession<A extends Agent = Agent> = Omit<AgentSession<A>, 'status' | 'turnStartedAt'> &
-  ({ status: 'idle' } | { status: 'working' | 'needsApproval'; busySince: number })
+export type NearbySession<A extends Agent = Agent> = SessionFields<A> &
+  ({ status: 'idle'; jobs: JobsFromClaude } | { status: 'working' | 'needsApproval'; busySince: number })
 
 // What one check found: the sessions it listed, or why it failed, which leaves its sessions unknown.
 export type CheckResult<A extends Agent> = { kind: 'listed'; sessions: NearbySession<A>[] } | { kind: 'failed'; reason: string }
@@ -45,7 +52,10 @@ export type SessionsLineProps = { segments: LineSegment[]; now: number }
 
 declare module 'claude-code' {
   interface PluginState {
-    // The target ids of the sessions last named to Claude in this conversation, sorted and comma-joined; null for none.
-    'claude-errands': { agentsNearby: AgentsNearby; agentsTold: string | null }
+    // agentsNearby is kept under a shape tag, so a value an earlier version of the mod stored, in another shape, reads as unpolled.
+    // agentsTold: the target ids of the sessions last named to Claude in this conversation, sorted and comma-joined; null for none.
+    // reminded: per target id, the newest job from this Claude session (JobsFromClaude's last) when Claude was last reminded to
+    // send that session its next part; a session never reminded has no key.
+    'claude-errands': { agentsNearby: Shaped<AgentsNearby>; agentsTold: string | null; reminded: Record<string, string | null> }
   }
 }

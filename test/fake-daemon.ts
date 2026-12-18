@@ -80,10 +80,10 @@ const answer = (method: string, params: Record<string, unknown>): unknown => {
   }
 }
 
-const held = new Map<string, () => void>()
+// The calls held on each method, oldest first; each message from the test releases the oldest.
+const held = new Map<string, (() => void)[]>()
 process.on('message', (method: string) => {
-  held.get(method)?.()
-  held.delete(method)
+  held.get(method)?.shift()?.()
 })
 
 const http = createServer()
@@ -124,7 +124,7 @@ new WebSocketServer({ server: http }).on('connection', client => client.on('mess
   }
   if (current.hold?.includes(frame.method)) {
     await new Promise<void>(resolve => {
-      held.set(frame.method, resolve)
+      held.set(frame.method, [...held.get(frame.method) ?? [], resolve])
       process.send?.(frame.method)
     })
   }

@@ -3,7 +3,7 @@
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
-import { loadJob, stateDir } from './job.ts'
+import { loadSentJob, stateDir } from './job.ts'
 import { SendRefusedError, TargetClosedError, type SettingsChange, type Target, type TargetActivity, type Transport, type TurnState } from './transport.ts'
 
 export type AgentName = 'pi' | 'omp'
@@ -317,7 +317,7 @@ const poll = async (target: string, jobId: string): Promise<TurnState> => {
 const send = async (target: string, jobId: string, message: string): Promise<SettingsChange> => {
   const { sessionId } = parseTarget(target)
   // The session reads the message from the job record, never from the socket; it must be the one claude-errands built.
-  if (loadJob(jobId).message !== message) throw new Error(`job record ${jobId} holds another message than the one to send`)
+  if (loadSentJob(jobId).message !== message) throw new Error(`job record ${jobId} holds another message than the one to send`)
   const holder = await resolve(target)
   const result = await exchange(holder.path, holder.pid, `${JSON.stringify({ v: 1, op: 'send', job: jobId, session: sessionId })}\n`, SEND_TIMEOUT_MS)
   if (result.kind === 'gone') throw new TargetClosedError(target, 'session')

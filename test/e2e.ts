@@ -9,6 +9,8 @@ import { discoverDaemon } from '../src/daemon.ts'
 import { startIsolated, until, type Isolated } from './harness.ts'
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
+// The Claude session nearby lists jobs for, as the mod passes its own.
+const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
 const token = (): string => randomBytes(4).toString('hex')
 const log: string[] = []
 
@@ -68,7 +70,7 @@ const inRepository = async (isolated: Isolated): Promise<void> => {
   // Codex titles the thread from the harness's setup turn, some seconds after that turn ends, so only the name's
   // presence is fixed, and nearby is read again until the title is there.
   const listed = await until('Codex to title the thread', 60, () => {
-    const near = cli(isolated, 'nearby', isolated.repo)
+    const near = cli(isolated, 'nearby', isolated.repo, '--session', CLAUDE_SESSION)
     assert.equal(near.status, 0, near.stderr)
     const parsed: { sessions: Array<{ agent: string; id: string; name: unknown; cwd: string; relativeCwd: string }>; failed: unknown[] } = JSON.parse(near.stdout)
     assert.deepEqual(parsed.failed, [])
@@ -80,7 +82,7 @@ const inRepository = async (isolated: Isolated): Promise<void> => {
   assert.equal(quietNear.status, 0, quietNear.stderr)
   assert.equal(quietNear.stdout, '')
   assert.equal(quietNear.stderr, '')
-  const notNear = cli(isolated, 'nearby', elsewhere)
+  const notNear = cli(isolated, 'nearby', elsewhere, '--session', CLAUDE_SESSION)
   assert.equal(notNear.status, 0, notNear.stderr)
   assert.equal(notNear.stdout, '{"sessions":[],"failed":[]}\n')
   const quietNotNear = cli(isolated, 'nearby', elsewhere, '--quiet')

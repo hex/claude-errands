@@ -59,6 +59,10 @@ const answering = (reply: string) => (socket: Socket): void => {
 // A socket name for a peer in this process, which is alive.
 const name = (agent: 'pi' | 'omp', instance: string): string => `${agent}-${instance}-${process.pid}.sock`
 
+// The Claude session nearby lists jobs for.
+const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
+const NO_JOBS = { open: 0, last: null }
+
 const hello = (fields: Record<string, unknown>): string => `${JSON.stringify({
   v: 1, agent: 'pi', instance: '0123456789ab', pid: process.pid, sessionId: '01a1c572-d7a3-74ae-83a7-a81395f4e714',
   name: null, cwd: '/', status: 'idle', turnStartedAt: null, busy: false, pausedOnBackgroundWork: false, job: null, ...fields,
@@ -71,13 +75,13 @@ test('nearby lists answering sessions below the folder, sorted by id, and leaves
   await peer(t, join(s.live, name('omp', '0123456789ab')), answering(hello({ agent: 'omp', sessionId: 'a-session', cwd: s.work })))
   await peer(t, join(s.live, name('pi', 'ba9876543210')), answering(hello({ instance: 'ba9876543210', sessionId: 'c-session', cwd: join(s.work, 'deleted') })))
   await peer(t, join(s.live, name('pi', 'aaaaaaaaaaaa')), answering(hello({ instance: 'aaaaaaaaaaaa', sessionId: 'd-session', cwd: s.root })))
-  const result = await cli(s, 'nearby', s.work)
+  const result = await cli(s, 'nearby', s.work, '--session', CLAUDE_SESSION)
   assert.equal(result.stderr, '')
   assert.deepEqual(JSON.parse(result.stdout), {
     sessions: [
-      { agent: 'omp', id: 'omp:a-session', name: null, cwd: s.work, relativeCwd: '.', status: 'idle', turnStartedAt: null },
-      { agent: 'pi', id: 'pi:a-session', name: null, cwd: join(s.work, 'sub'), relativeCwd: 'sub', status: 'needsApproval', turnStartedAt: '2026-11-10T12:00:00.000Z' },
-      { agent: 'pi', id: 'pi:z-session', name: 'Fix tests', cwd: join(s.work, 'sub'), relativeCwd: 'sub', status: 'working', turnStartedAt: '2026-11-10T13:00:00.000Z' },
+      { agent: 'omp', id: 'omp:a-session', name: null, cwd: s.work, relativeCwd: '.', status: 'idle', turnStartedAt: null, jobs: NO_JOBS },
+      { agent: 'pi', id: 'pi:a-session', name: null, cwd: join(s.work, 'sub'), relativeCwd: 'sub', status: 'needsApproval', turnStartedAt: '2026-11-10T12:00:00.000Z', jobs: null },
+      { agent: 'pi', id: 'pi:z-session', name: 'Fix tests', cwd: join(s.work, 'sub'), relativeCwd: 'sub', status: 'working', turnStartedAt: '2026-11-10T13:00:00.000Z', jobs: null },
     ],
     failed: [],
   })
@@ -99,12 +103,12 @@ test('two TUIs on one session are listed once, with the most urgent status and t
   await peer(t, join(s.live, name('pi', '000000000002')), answering(hello({ ...twin, instance: '000000000002', name: 'Second', cwd: join(s.work, 'sub'), status: 'needsApproval', turnStartedAt: '2026-11-10T12:00:00.000Z' })))
   await peer(t, join(s.live, name('pi', '000000000003')), answering(hello({ ...twin, instance: '000000000003', name: 'Third', cwd: join(s.work, 'sub'), status: 'needsApproval', turnStartedAt: '2026-11-10T11:00:00.000Z' })))
   await peer(t, join(s.live, name('omp', '000000000004')), answering(hello({ ...twin, agent: 'omp', instance: '000000000004', cwd: s.work })))
-  const result = await cli(s, 'nearby', s.work)
+  const result = await cli(s, 'nearby', s.work, '--session', CLAUDE_SESSION)
   assert.equal(result.stderr, '')
   assert.deepEqual(JSON.parse(result.stdout), {
     sessions: [
-      { agent: 'omp', id: 'omp:twin-session', name: null, cwd: s.work, relativeCwd: '.', status: 'idle', turnStartedAt: null },
-      { agent: 'pi', id: 'pi:twin-session', name: 'Lowest', cwd: s.work, relativeCwd: '.', status: 'needsApproval', turnStartedAt: '2026-11-10T11:00:00.000Z' },
+      { agent: 'omp', id: 'omp:twin-session', name: null, cwd: s.work, relativeCwd: '.', status: 'idle', turnStartedAt: null, jobs: NO_JOBS },
+      { agent: 'pi', id: 'pi:twin-session', name: 'Lowest', cwd: s.work, relativeCwd: '.', status: 'needsApproval', turnStartedAt: '2026-11-10T11:00:00.000Z', jobs: null },
     ],
     failed: [],
   })
@@ -116,12 +120,69 @@ test('twins are listed once: idle when every twin is idle, working when one work
   await peer(t, join(s.live, name('pi', '000000000002')), answering(hello({ sessionId: 'idle-twins', instance: '000000000002', cwd: s.work })))
   await peer(t, join(s.live, name('pi', '000000000003')), answering(hello({ sessionId: 'busy-twins', instance: '000000000003', cwd: s.work })))
   await peer(t, join(s.live, name('pi', '000000000004')), answering(hello({ sessionId: 'busy-twins', instance: '000000000004', cwd: s.work, status: 'working', turnStartedAt: '2026-11-10T09:00:00.000Z' })))
-  const result = await cli(s, 'nearby', s.work)
+  const result = await cli(s, 'nearby', s.work, '--session', CLAUDE_SESSION)
   assert.equal(result.stderr, '')
   assert.deepEqual(JSON.parse(result.stdout).sessions, [
-    { agent: 'pi', id: 'pi:busy-twins', name: null, cwd: s.work, relativeCwd: '.', status: 'working', turnStartedAt: '2026-11-10T09:00:00.000Z' },
-    { agent: 'pi', id: 'pi:idle-twins', name: null, cwd: s.work, relativeCwd: '.', status: 'idle', turnStartedAt: null },
+    { agent: 'pi', id: 'pi:busy-twins', name: null, cwd: s.work, relativeCwd: '.', status: 'working', turnStartedAt: '2026-11-10T09:00:00.000Z', jobs: null },
+    { agent: 'pi', id: 'pi:idle-twins', name: null, cwd: s.work, relativeCwd: '.', status: 'idle', turnStartedAt: null, jobs: NO_JOBS },
   ])
+})
+
+// The time n seconds from now, as a job record holds it.
+const inSeconds = (n: number): string => new Date(Date.now() + n * 1000).toISOString()
+
+// A job record as send or send --after writes it, with only the fields nearby reads, sent or queued n seconds from now unless
+// fields give its time, so a higher n is a newer job.
+const jobRecord = (s: Scratch, n: number, fields: Record<string, unknown>): string => {
+  const id = `errand-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+  const at = inSeconds(n)
+  const record = fields.delivery === 'queued'
+    ? { id, transport: 'pi', sessionId: CLAUDE_SESSION, after: 'errand-00000000-0000-4000-8000-000000000000', queuedAt: at, claudePid: process.pid, outcome: null, ...fields }
+    : { id, transport: 'pi', sessionId: CLAUDE_SESSION, sentAt: at, outcome: null, ...fields }
+  const jobs = join(s.root, 'state', 'claude-errands', 'jobs')
+  mkdirSync(jobs, { recursive: true })
+  writeFileSync(join(jobs, `${id}.json`), JSON.stringify(record))
+  return id
+}
+
+const SETTLED = { kind: 'completed', finalMessage: 'Done.', error: null, changes: null, capturedAt: '2026-12-18T09:00:00.000Z' }
+// No process has this id: macOS gives out at most 99998.
+const OTHER_CLAUDE_PID = 99_999_999
+const OTHER_CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000002'
+
+test("nearby --session counts the session's open jobs to each idle session and names its newest, and lists no jobs for a busy one", async t => {
+  const s = scratch(t)
+  await peer(t, join(s.live, name('pi', '000000000001')), answering(hello({ instance: '000000000001', sessionId: 'alpha', cwd: s.work })))
+  await peer(t, join(s.live, name('pi', '000000000002')), answering(hello({ instance: '000000000002', sessionId: 'beta', cwd: join(s.work, 'sub') })))
+  await peer(t, join(s.live, name('pi', '000000000003')), answering(hello({ instance: '000000000003', sessionId: 'gamma', cwd: s.work })))
+  await peer(t, join(s.live, name('pi', '000000000004')), answering(hello({ instance: '000000000004', sessionId: 'delta', cwd: s.work, status: 'working', turnStartedAt: '2026-11-10T13:00:00.000Z' })))
+  jobRecord(s, 1, { target: 'pi:alpha', delivery: 'refused', outcome: { ...SETTLED, kind: 'abandoned' } })
+  jobRecord(s, 2, { target: 'pi:alpha', delivery: 'sent' })
+  // The newest, sent after the others though its id sorts between theirs.
+  const alphaNewest = jobRecord(s, 3, { target: 'pi:alpha', delivery: 'sent', outcome: SETTLED, sentAt: inSeconds(20) })
+  jobRecord(s, 4, { target: 'pi:alpha', delivery: 'unknown' })
+  jobRecord(s, 5, { target: 'pi:alpha', delivery: 'sending' })
+  jobRecord(s, 6, { target: 'pi:alpha', delivery: 'sent', sessionId: OTHER_CLAUDE_SESSION })
+  jobRecord(s, 7, { target: 'pi:beta', delivery: 'queued' })
+  // Settled before it was sent, as drain cancels a job whose predecessor failed.
+  jobRecord(s, 8, { target: 'pi:beta', delivery: 'queued', outcome: { ...SETTLED, kind: 'abandoned' } })
+  // Queued by a Claude process of the same session that this command does not run under: only that process's drain sends it.
+  jobRecord(s, 9, { target: 'pi:beta', delivery: 'queued', claudePid: OTHER_CLAUDE_PID })
+  jobRecord(s, 10, { target: 'pi:delta', delivery: 'sent' })
+  // Queued by the Claude process this command runs under, from another of its sessions: drain sends it, so it counts.
+  const betaNewest = jobRecord(s, 11, { target: 'pi:beta', delivery: 'queued', sessionId: OTHER_CLAUDE_SESSION })
+  const result = await cli(s, 'nearby', s.work, '--session', CLAUDE_SESSION)
+  assert.equal(result.stderr, '')
+  const listed = (id: string, cwd: string, relativeCwd: string) => ({ agent: 'pi', id, name: null, cwd, relativeCwd, status: 'idle', turnStartedAt: null })
+  assert.deepEqual(JSON.parse(result.stdout), {
+    sessions: [
+      { ...listed('pi:alpha', s.work, '.'), jobs: { open: 3, last: alphaNewest } },
+      { ...listed('pi:beta', join(s.work, 'sub'), 'sub'), jobs: { open: 2, last: betaNewest } },
+      { ...listed('pi:delta', s.work, '.'), status: 'working', turnStartedAt: '2026-11-10T13:00:00.000Z', jobs: null },
+      { ...listed('pi:gamma', s.work, '.'), jobs: NO_JOBS },
+    ],
+    failed: [],
+  })
 })
 
 test('a socket whose process died is removed and not listed', async t => {
@@ -217,7 +278,7 @@ for (const [behaviour, reason, onConnection] of unreadable) {
     const result = await cli(s, 'targets')
     assert.deepEqual(result, { code: 0, stdout: `${name('pi', '0123456789ab')}  (unreadable: ${reason})\n`, stderr: '' })
     assert.equal(existsSync(path), true)
-    const near = await cli(s, 'nearby', '/')
+    const near = await cli(s, 'nearby', '/', '--session', CLAUDE_SESSION)
     assert.equal(near.stdout, '{"sessions":[],"failed":[]}\n')
   })
 }
@@ -237,7 +298,7 @@ test('session ids are listed as each host accepts them: pi with dots and undersc
   const s = scratch(t)
   await peer(t, join(s.live, name('pi', '0123456789ab')), answering(hello({ sessionId: 'my_task.1', cwd: s.work })))
   await peer(t, join(s.live, name('omp', '0123456789ab')), answering(hello({ agent: 'omp', sessionId: '_my_task-1', cwd: s.work })))
-  const result = await cli(s, 'nearby', s.work)
+  const result = await cli(s, 'nearby', s.work, '--session', CLAUDE_SESSION)
   assert.equal(result.stderr, '')
   assert.deepEqual(JSON.parse(result.stdout).sessions.map((session: { id: string }) => session.id), ['omp:_my_task-1', 'pi:my_task.1'])
 })

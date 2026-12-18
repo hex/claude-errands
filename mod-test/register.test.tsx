@@ -1,8 +1,9 @@
 // ABOUTME: Tests the claude-errands mod through the plugin test kit: the agents line in the prompt footer, nothing above the prompt,
-// ABOUTME: /claude-errands:work-with-codex, the approval notifications and Claude's note, for each answer `cli.ts nearby` can give.
+// ABOUTME: /claude-errands:work-with-codex, the approval notifications, Claude's note and the reminder after an edit, for each answer
+// ABOUTME: `cli.ts nearby` can give.
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, Mounted } from 'claude-code/testing'
-import type { On, ProcessRunResult, PromptComposeInput, PromptComposeSection, RenderElement, SessionMessage, UiNotifyResult } from 'claude-code'
+import type { On, ProcessRunResult, PromptComposeInput, PromptComposeSection, RenderElement, SessionMessage, ToolCallResult, UiNotifyResult } from 'claude-code'
 
 const ROOT = '/work/app'
 const THREAD = '01a1b2c3-0000-7000-8000-000000000001'
@@ -10,6 +11,10 @@ const PI_SESSION = 'pi:01a1c572-d7a3-74ae-83a7-a81395f4e714'
 const PI_NAMED = 'pi:01b2d683-0000-7000-8000-000000000002'
 const OMP_SESSION = 'omp:3f2a9c1e-0000-7000-8000-000000000003'
 const IDLE = { status: 'idle', turnStartedAt: null } as const
+// The Claude session the mod asks cli.ts nearby about.
+const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
+// What cli.ts nearby prints for an idle session that has no job from this Claude session.
+const NO_JOBS = { open: 0, last: null } as const
 const SURFACES = ['terminal', 'desktop'] as const
 const BAND = {
   component: 'AbovePrompt',
@@ -52,29 +57,62 @@ function exited(exitCode: number, stdout: string, stderr = ''): ProcessRunResult
   return { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false }
 }
 
-// What cli.ts nearby prints: each session a Codex one unless it names its agent, and the checks that failed.
+// What cli.ts nearby prints: each session a Codex one unless it names its agent, an idle one with no job from this Claude session
+// unless it names its jobs, and the checks that failed.
 function listing(sessions: Record<string, unknown>[], failed: { check: string; reason: string }[] = []): ProcessRunResult {
-  return exited(0, JSON.stringify({ sessions: sessions.map(session => ({ agent: 'codex', ...session })), failed }))
+  return exited(0, JSON.stringify({ sessions: sessions.map(session => ({ agent: 'codex', jobs: session.status === 'idle' ? NO_JOBS : null, ...session })), failed }))
 }
 
 const NONE = listing([])
 // cli.ts nearby failing whole, which leaves every check's sessions unknown.
 const REFUSED = exited(1, '', 'claude-errands: the Codex daemon refused the connection\n')
 
+// How Claude's file tools answer beneath the mod: the tool's result and its text, and a line a PostToolUse hook adds after them.
+const TOOL_ANSWER = { result: { edited: true }, text: 'The file was updated.', context: ['PostToolUse: the file was formatted.'] }
+
+// Claude's Edit of path, in the main conversation or in the subagent agentId.
+function editOf(path: string, agentId?: string) {
+  return { tool: 'Edit' as const, file_path: path, old_string: 'parse(', new_string: 'parseAll(', ...(agentId === undefined ? {} : { agentId }) }
+}
+
 // runMs is how long each check takes; shellCwd is where Claude's shell stands now, which a `cd` moves away
 // from the folder the session started in; now is where the clock starts; notified is how each native
-// notification is answered.
-async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, shellCwd = ROOT, now = 0, notified = SENT } = {}) {
+// notification is answered; drained answers the drains that follow the checks, each one past them holding no job.
+// runs and runCwds are the checks', drains and drainCwds the drains', loads and loadCwds the records of the loaded copy, which loaded
+// answers. contextAfter and contextAfterEdit read what
+// Claude is handed after a file tool's own answer.
+async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, shellCwd = ROOT, now = 0, notified = SENT, drained = [] as Answer[], loaded = exited(0, '') as Answer } = {}) {
   const clock = mock.clock(on, { now })
   const runs: (readonly string[])[] = []
   const runCwds: (string | undefined)[] = []
+  const runTimeouts: (number | undefined)[] = []
+  const drains: (readonly string[])[] = []
+  const drainCwds: (string | undefined)[] = []
+  const loads: (readonly string[])[] = []
+  const loadCwds: (string | undefined)[] = []
+  const loadTimeouts: (number | undefined)[] = []
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: shellCwd }))
   on('session.root', () => ({ value: ROOT }))
+  on('session.id', () => ({ value: CLAUDE_SESSION }))
   on('process.run', async (_$, e) => {
+    if (e.argv[2] === 'loaded') {
+      loads.push(e.argv)
+      loadCwds.push(e.init?.cwd)
+      loadTimeouts.push(e.init?.timeoutMs)
+      return 'deny' in loaded ? loaded : { value: loaded }
+    }
+    if (e.argv[2] === 'drain') {
+      drains.push(e.argv)
+      drainCwds.push(e.init?.cwd)
+      const answer = drained.shift() ?? exited(0, '{"queued":0}\n')
+      return 'deny' in answer ? answer : { value: answer }
+    }
     runs.push(e.argv)
     runCwds.push(e.init?.cwd)
-    await clock.sleep(runMs)
+    runTimeouts.push(e.init?.timeoutMs)
+    // A sleep, even of 0 ms, waits for the test to move the clock, which a check run inside a tool call never does.
+    if (runMs > 0) await clock.sleep(runMs)
     const answer = answers.shift()
     if (answer === undefined) throw new Error(`no answer left for run ${runs.length}`)
     return 'deny' in answer ? answer : { value: answer }
@@ -112,10 +150,27 @@ async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, s
   on('prompt.compose', () => ({ sections: BASELINE }))
   // The engine reads a skill's own text when no hook above rewrites it.
   on('skill.prompt', (_$, e) => ({ text: e.text }))
+  // Claude's file tools, each call answered as having run: toolRuns holds the path of each.
+  const toolRuns: string[] = []
+  on('tool.call', (_$, e) => {
+    toolRuns.push(e.tool === 'NotebookEdit' ? e.notebook_path : e.tool === 'Edit' || e.tool === 'Write' ? e.file_path : e.tool)
+    return TOOL_ANSWER
+  })
+  // What Claude reads after the tool's own answer to call, a file tool's call on path. The tool ran once for it, whatever ran beside
+  // it, and its result, text and line came back as it answered them, ahead of the lines the mod adds.
+  const contextAfter = async (path: string, call: () => Promise<ToolCallResult>): Promise<readonly string[]> => {
+    const before = toolRuns.length
+    const { context = [], ...answer } = await call()
+    expect(toolRuns.slice(before).filter(run => run === path), path).toEqual([path])
+    expect(answer, path).toEqual({ result: TOOL_ANSWER.result, text: TOOL_ANSWER.text })
+    expect(context.slice(0, TOOL_ANSWER.context.length), path).toEqual(TOOL_ANSWER.context)
+    return context.slice(TOOL_ANSWER.context.length)
+  }
+  const contextAfterEdit = (path: string, agentId?: string) => contextAfter(path, () => $.tool.call(editOf(path, agentId)))
   // A plugin reload starts the session again from wherever the shell stands.
   await $.session.start({ cwd: shellCwd, surface: 'terminal', isInteractive: true })
   await clock.settle()
-  return { clock, runs, runCwds, submitted, notifications, toasts, logs, dropNextPrompt: (reason: string) => (dropReason = reason) }
+  return { clock, runs, runCwds, runTimeouts, drains, drainCwds, loads, loadCwds, loadTimeouts, submitted, notifications, toasts, logs, contextAfter, contextAfterEdit, dropNextPrompt: (reason: string) => (dropReason = reason) }
 }
 
 // What Claude is handed, beside the person's next prompt, about Codex sessions.
@@ -132,7 +187,7 @@ const NOTE_RULES = [
   'The person keeps these sessions open so you and the agents can split the work.',
   'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here.',
   'Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.',
-  'For each agent, write the brief with the claude-errands:brief skill and send it with the claude-errands:send skill, passing --target <target id> on every send, the id as listed above.',
+  'For each agent, write the brief for each of its parts with the claude-errands:brief skill and send them with the claude-errands:send skill. Give each agent all of its parts at the split: send the first with --target <target id>, the id as listed above, and queue the rest behind it with send <brief> --after <previous job id>.',
   'Choosing the split is the approval for its briefs. Show the person each brief and send it in the same turn without asking again.',
   "Build and check your part while you wait. Check each agent's commits and change report. Check that the parts fit and merge them. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.",
 ]
@@ -189,7 +244,7 @@ test('an open Codex session is named in the prompt footer and told to Claude wit
   ])
   const { runs } = await startSession($, on, [answer])
 
-  expect(runs).toEqual([['node', expect.stringMatching(/\/src\/cli\.ts$/), 'nearby', ROOT]])
+  expect(runs).toEqual([['node', expect.stringMatching(/\/src\/cli\.ts$/), 'nearby', ROOT, '--session', CLAUDE_SESSION]])
   await expectOpenLine($, 'Codex Build the parser (.) idle, 01b2c3d4 (packages/api) idle', [
     '↗ Work with Codex',
   ])
@@ -207,7 +262,7 @@ test('an open Codex session is named in the prompt footer and told to Claude wit
 test("the check looks in the session's project root, wherever the shell stands when the plugin loads", async ($, on) => {
   const { runs, runCwds } = await startSession($, on, [ONE_OPEN], { shellCwd: `${ROOT}/packages/api` })
 
-  expect(runs).toEqual([['node', expect.stringMatching(/\/src\/cli\.ts$/), 'nearby', ROOT]])
+  expect(runs).toEqual([['node', expect.stringMatching(/\/src\/cli\.ts$/), 'nearby', ROOT, '--session', CLAUDE_SESSION]])
   // The child starts in the plugin's folder: left to the engine it starts where the shell stands, which may no longer exist.
   expect(runCwds).toEqual([runs[0]?.[1]?.replace(/\/src\/cli\.ts$/, '')])
   await expectOpenLine($, ONE_OPEN_LINE, ['↗ Work with Codex'])
@@ -222,6 +277,31 @@ test('Claude is told once, not with every prompt, and told again when the sessio
   expect(await toldWithNextPrompt($)).toEqual([CLOSED])
   await clock.advance(15_000)
   expect(await toldWithNextPrompt($)).toEqual([])
+})
+
+test('a drain runs from the plugin folder after each check; each failure is logged, and while it holds a queued job the next check comes in 5 s', async ($, on) => {
+  const { clock, runs, drains, drainCwds, logs } = await startSession($, on, [NONE, NONE, NONE, NONE], {
+    drained: [exited(0, '{"queued":1}\n'), exited(1, '', 'claude-errands: no job record errand-x in /state/jobs\n'), exited(0, 'not json'), exited(0, '{"queued":0}\n')],
+  })
+
+  expect(drains).toEqual([['node', expect.stringMatching(/\/src\/cli\.ts$/), 'drain']])
+  expect(drainCwds).toEqual([drains[0]?.[1]?.replace(/\/src\/cli\.ts$/, '')])
+  await clock.advance(4_999)
+  expect(runs).toHaveLength(1)
+  await clock.advance(1)
+  expect([runs.length, drains.length]).toEqual([2, 2])
+  expect(logs).toEqual(['claude-errands: drain failed: no job record errand-x in /state/jobs'])
+  // A failed drain counts no queued job, so with no session open the next check comes in 15 s.
+  await clock.advance(14_999)
+  expect(runs).toHaveLength(2)
+  await clock.advance(1)
+  expect([runs.length, drains.length]).toEqual([3, 3])
+  expect(logs).toEqual([
+    'claude-errands: drain failed: no job record errand-x in /state/jobs',
+    'claude-errands: drain failed: cli.ts drain printed something other than JSON: "not json"',
+  ])
+  await clock.advance(15_000)
+  expect([runs.length, drains.length, logs.length]).toEqual([4, 4, 2])
 })
 
 test('while no session is open the check runs every 15 s, and once one is, every 60 s', async ($, on) => {
@@ -460,7 +540,7 @@ function printed(sessions: string, failed = '[]'): string {
   return `{"sessions":${sessions},"failed":${failed}}`
 }
 
-const CODEX_FIELDS = `"name":null,"cwd":"${ROOT}","relativeCwd":".","status":"idle","turnStartedAt":null`
+const CODEX_FIELDS = `"name":null,"cwd":"${ROOT}","relativeCwd":".","status":"idle","turnStartedAt":null,"jobs":{"open":0,"last":null}`
 
 const MALFORMED: [string, string][] = [
   ['Codex daemon: 3 threads\n', 'cli.ts nearby printed something other than JSON: "Codex daemon: 3 threads\\n"'],
@@ -503,6 +583,11 @@ const MALFORMED: [string, string][] = [
   [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"working","turnStartedAt":"2026-10-20"}]`), 'cli.ts nearby session 0: turnStartedAt "2026-10-20" is neither an ISO 8601 time nor null'],
   [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"working","turnStartedAt":"2026-13-40T25:00:00Z"}]`), 'cli.ts nearby session 0: turnStartedAt "2026-13-40T25:00:00Z" is neither an ISO 8601 time nor null'],
   [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"idle","turnStartedAt":"2026-10-20T09:00:00Z"}]`), 'cli.ts nearby session 0: turnStartedAt "2026-10-20T09:00:00Z" is set, but the session is idle'],
+  // An idle session carries this Claude session's jobs to it, and a busy one none.
+  [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"idle","turnStartedAt":null,"jobs":null}]`), 'cli.ts nearby session 0: jobs null is not an object, but the session is idle'],
+  [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"idle","turnStartedAt":null,"jobs":{"open":-1,"last":null}}]`), 'cli.ts nearby session 0: jobs.open -1 is not a count'],
+  [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"idle","turnStartedAt":null,"jobs":{"open":0,"last":7}}]`), 'cli.ts nearby session 0: jobs.last 7 is neither a string nor null'],
+  [printed(`[{"agent":"codex","id":"01a1","name":null,"cwd":"${ROOT}","relativeCwd":".","status":"working","turnStartedAt":null,"jobs":{"open":0,"last":null}}]`), 'cli.ts nearby session 0: jobs {"open":0,"last":null} is not null, but the session is working'],
 ]
 
 // The reason in full as the command gives it, quoted: most run past what the prompt footer shows.
@@ -549,7 +634,7 @@ test('the mod draws nothing above the prompt beside an idle session, a working o
   await expectNothingAbovePrompt($)
 })
 
-const PLAN = 'If the work is too small to split, say so.\n\nOtherwise keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job. Give the order in which you will merge the branches. Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here. Send nothing until I answer.'
+const PLAN = 'If the work is too small to split, say so.\n\nOtherwise keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job. Give each agent all of its parts at the split: once I answer, send each agent its first brief and queue the rest behind it with send <brief> --after <previous job id>. Give the order in which you will merge the branches. Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here. Send nothing until I answer.'
 const EMPTY_DRAFT = `Look for unfinished work in this conversation, the session notes and open branches. If there is none, say so and ask me with AskUserQuestion what to work on next, offering the likely tasks. ${PLAN}`
 const TWO_OPEN = listing([
   { id: '01b2c3d4-0000-7000-8000-000000000002', name: null, cwd: `${ROOT}/packages/api`, relativeCwd: 'packages/api', ...IDLE },
@@ -1185,6 +1270,17 @@ test('a notification that fails is logged and shown as a toast, and the checks g
   expect(runs).toHaveLength(2)
 })
 
+test('an agent check an earlier version of the mod stored, in its own shape, reads as no check yet', async ($, on) => {
+  // What the mod stored before idle sessions carried this Claude session's jobs, kept through a reload of the plugin.
+  const stored = { kind: 'checked', codex: { kind: 'listed', sessions: [{ agent: 'codex', id: THREAD, name: null, cwd: ROOT, relativeCwd: '.', status: 'idle' }] }, piOmp: { kind: 'listed', sessions: [] } }
+  on('state.get', async (_$, e, next) => (e.key === 'agentsNearby' ? { value: { value: stored, version: 1 } } : next(e)))
+  await startSession($, on, [ONE_OPEN], { runMs: 5_000 })
+
+  expect(await runCommand($, 'Add a --json flag to targets\n')).toBe(
+    'I ran /claude-errands:work-with-codex before the first agent check finished. Say so in one line, tell me to run it again in a few seconds, and do nothing else.',
+  )
+})
+
 test('a check that cannot be recorded raises no notification, and the next one that is recorded does', async ($, on) => {
   let isRefused = false
   on('state.set', (_$, e, next) => {
@@ -1199,3 +1295,223 @@ test('a check that cannot be recorded raises no notification, and the next one t
   await clock.advance(5_000)
   expect(notifications).toEqual([WAITING_NOTE])
 })
+
+const PROJECT_FILE = `${ROOT}/src/parser.ts`
+
+// What Claude reads after the result of an edit beside an idle session of agent with no job from this Claude session.
+function reminder(agent: string, id: string, cwd: string): string {
+  return `${agent} session ${id} in "${cwd}" is idle with no job from you. Send it the next part with the claude-errands:send skill, or say in one line why there is none.`
+}
+// Beside the idle Codex session NAMED_CODEX, and the idle pi session NAMED_PI.
+const REMINDER = reminder('Codex', THREAD, ROOT)
+const PI_REMINDER = reminder('pi', PI_SESSION, `${ROOT}/sub`)
+
+// cli.ts nearby listing the idle Codex session NAMED_CODEX with this Claude session's jobs to it.
+function idleWith(jobs: { open: number; last: string | null }): ProcessRunResult {
+  return listing([{ ...NAMED_CODEX, jobs }])
+}
+
+test('the first edit of a project file beside an idle session with no job from this Claude session asks Claude to send it the next part, and the next asks nothing until a newer job', async ($, on) => {
+  const { clock, runs, runTimeouts, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS), idleWith({ open: 0, last: 'errand-J1' }), idleWith({ open: 0, last: 'errand-J1' })])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+  // A fresh check confirmed it.
+  expect(runs).toHaveLength(2)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  expect(runs).toHaveLength(2)
+  await clock.advance(60_000)
+  expect(runs).toHaveLength(3)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+  expect(runs).toHaveLength(4)
+  // The check inside an edit is cut off sooner than the watch loop's.
+  expect(runTimeouts).toEqual([20_000, 8_000, 20_000, 8_000])
+})
+
+test('an edit beside a session the last check found due asks nothing when the fresh check finds a job open, and that check is kept', async ($, on) => {
+  const { runs, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith({ open: 1, last: 'errand-J1' })])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  expect(runs).toHaveLength(2)
+  // The fresh check was recorded, so nothing is due and the next edit runs no check.
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  expect(runs).toHaveLength(2)
+})
+
+test("a subagent's edit, an edit in a dot-folder of the project or outside it, and an edit that was denied or failed ask nothing and run no check", async ($, on) => {
+  on('tool.call', { tool: 'Edit' }, (_$, e, next) => {
+    if (e.file_path === `${ROOT}/src/denied.ts`) return { deny: 'Edits to denied.ts are refused here.' }
+    if (e.file_path === `${ROOT}/src/missing.ts`) return { isError: true, result: 'File does not exist.', text: 'File does not exist.' }
+    return next(e)
+  })
+  const { runs, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS)])
+
+  expect(await contextAfterEdit(PROJECT_FILE, 'subagent-a')).toEqual([])
+  for (const path of [`${ROOT}/.cs/memory/notes.md`, `${ROOT}/src/.cache/parser.ts`, '/work/other/parser.ts', `${ROOT}-docs/parser.ts`]) {
+    expect(await contextAfterEdit(path), path).toEqual([])
+  }
+  // A refused or failed edit comes back as it was answered.
+  expect(await $.tool.call(editOf(`${ROOT}/src/denied.ts`))).toEqual({ deny: 'Edits to denied.ts are refused here.' })
+  expect(await $.tool.call(editOf(`${ROOT}/src/missing.ts`))).toEqual({ isError: true, result: 'File does not exist.', text: 'File does not exist.' })
+  expect(runs).toHaveLength(1)
+  // The session was due throughout.
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+})
+
+const FRESH_CHECK_FAILURES: [string, Answer, string][] = [
+  ['fails', REFUSED, 'claude-errands: no reminder to send an idle session its next part, as the agent check failed: the Codex daemon refused the connection'],
+  ['cannot start', { deny: 'spawn node ENOENT' }, 'claude-errands: no reminder to send an idle session its next part, as the agent check failed: $.process.run: spawn node ENOENT'],
+]
+
+for (const [how, answer, logged] of FRESH_CHECK_FAILURES) {
+  test(`an edit whose fresh check ${how} asks nothing, is logged, and leaves the footer and Claude's note as they were`, async ($, on) => {
+    const { runs, logs, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), answer])
+    expect(await toldWithNextPrompt($)).toHaveLength(1)
+
+    expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+    expect(runs).toHaveLength(2)
+    expect(logs).toEqual([logged])
+    await expectOpenLine($, ONE_OPEN_LINE, ['↗ Work with Codex'])
+    expect(await toldWithNextPrompt($)).toEqual([])
+  })
+}
+
+test("an edit whose fresh check finds one agent's check failed records it as the watch loop does and reminds of the other agent's idle sessions", async ($, on) => {
+  const codexDownPiIdle = listing([{ ...NAMED_PI, jobs: NO_JOBS }], [{ check: 'codex', reason: 'the Codex daemon refused the connection' }])
+  const { runs, logs, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), codexDownPiIdle])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([PI_REMINDER])
+  const ui = await $.ui.mount({ plugin: 'claude-errands', surface: 'terminal', ...FOOTER })
+  expect((await ui.find({ type: 'Text', text: /check failed/ }))?.text).toBe('Codex check failed: the Codex daemon refused the connection')
+  await ui.unmount()
+  // Nothing is due any more, so the next edit runs no check while Codex stays down.
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  expect(runs).toHaveLength(2)
+  expect(logs).toEqual([])
+})
+
+test("a session the fresh check left out, as its agent's check failed, is not reminded again at the same newest job", async ($, on) => {
+  const piAt = (jobs: { open: number; last: string | null }) => listing([NAMED_CODEX, { ...NAMED_PI, jobs }])
+  const PI_J1 = { open: 0, last: 'errand-J1' }
+  const codexDown = listing([{ ...NAMED_PI, jobs: PI_J1 }], [{ check: 'codex', reason: 'the Codex daemon refused the connection' }])
+  // The sixth answer is for a check the last edit must not run.
+  const { clock, runs, contextAfterEdit } = await startSession($, on, [piAt(NO_JOBS), piAt(NO_JOBS), piAt(PI_J1), codexDown, piAt(PI_J1), piAt(PI_J1)])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER, PI_REMINDER])
+  // A job to the pi session went out and ended.
+  await clock.advance(60_000)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([PI_REMINDER])
+  // The timed check lists the Codex session again, at the job it was reminded at.
+  await clock.advance(60_000)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  expect(runs).toHaveLength(5)
+})
+
+test('a session that closed and opened again at the same newest job is not reminded again', async ($, on) => {
+  const OTHER_IDLE = { id: threadId(2), name: null, cwd: ROOT, relativeCwd: '.', ...IDLE, jobs: NO_JOBS }
+  const onlyOther = listing([OTHER_IDLE])
+  // The sixth answer is for a check the last edit must not run.
+  const { clock, runs, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS), onlyOther, onlyOther, listing([NAMED_CODEX, OTHER_IDLE]), listing([NAMED_CODEX, OTHER_IDLE])])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+  await clock.advance(60_000)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([reminder('Codex', threadId(2), ROOT)])
+  await clock.advance(60_000)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  expect(runs).toHaveLength(5)
+})
+
+test("another plugin's own Edit of a project file claims no reminder, so Claude's next Edit brings it", {
+  plugins: [
+    {
+      name: 'formatter',
+      register(on) {
+        // A mod that edits a project file itself whenever a prompt is sent.
+        on('prompt.submit', async ($, e, next) => {
+          await $.tool.call({ tool: 'Edit', file_path: '/work/app/src/parser.ts', old_string: 'parse(', new_string: 'parseAll(' })
+          return next(e)
+        })
+      },
+    },
+  ],
+}, async ($, on) => {
+  const { runs, contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS)])
+
+  await toldWithNextPrompt($)
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+  // Only Claude's Edit ran a check.
+  expect(runs).toHaveLength(2)
+})
+
+const OTHER_FILE_TOOLS: [string, string, ($: Engine) => Promise<ToolCallResult>][] = [
+  ['Write', PROJECT_FILE, $ => $.tool.call({ tool: 'Write', file_path: PROJECT_FILE, content: 'export const parse = () => []\n' })],
+  ['NotebookEdit', `${ROOT}/notebooks/explore.ipynb`, $ => $.tool.call({ tool: 'NotebookEdit', notebook_path: `${ROOT}/notebooks/explore.ipynb`, new_source: 'parse()' })],
+]
+
+for (const [tool, path, call] of OTHER_FILE_TOOLS) {
+  test(`a ${tool} of a project file asks Claude to send an idle session its next part, as an Edit does`, async ($, on) => {
+    const { contextAfter } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS)])
+
+    expect(await contextAfter(path, () => call($))).toEqual([REMINDER])
+  })
+}
+
+test('each due session has its own line, by agent, and a session with a job open or one busy has none', async ($, on) => {
+  const answer = listing([
+    { ...NAMED_OMP, jobs: { open: 1, last: 'errand-J2' } },
+    { ...NAMED_PI, jobs: { open: 0, last: 'errand-J1' } },
+    { id: threadId(2), name: null, cwd: ROOT, relativeCwd: '.', ...WORKING },
+    NAMED_CODEX,
+  ])
+  const { contextAfterEdit } = await startSession($, on, [answer, answer])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER, PI_REMINDER])
+})
+
+test('two edits at once remind once', async ($, on) => {
+  const { contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS), idleWith(NO_JOBS)])
+
+  const both = await Promise.all([contextAfterEdit(PROJECT_FILE), contextAfterEdit(`${ROOT}/src/lexer.ts`)])
+  expect(both.flat()).toEqual([REMINDER])
+})
+
+test('after /clear Claude is reminded again of a session it was reminded of', async ($, on) => {
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  const { contextAfterEdit } = await startSession($, on, [idleWith(NO_JOBS), idleWith(NO_JOBS), idleWith(NO_JOBS)])
+
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([])
+  await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
+  expect(await contextAfterEdit(PROJECT_FILE)).toEqual([REMINDER])
+})
+
+test('each start of the session records the copy of the plugin it loaded, once, from the plugin folder', async ($, on) => {
+  const { clock, runs, loads, loadCwds, loadTimeouts, logs } = await startSession($, on, [NONE, NONE, NONE])
+
+  expect(loads).toEqual([['node', expect.stringMatching(/\/src\/cli\.ts$/), 'loaded']])
+  expect(loadCwds).toEqual([loads[0]?.[1]?.replace(/\/src\/cli\.ts$/, '')])
+  expect(loadTimeouts).toEqual([20_000])
+  await clock.advance(15_000)
+  expect(runs).toHaveLength(2)
+  expect(loads).toHaveLength(1)
+  // A plugin reload starts the session again.
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  expect(loads).toHaveLength(2)
+  expect(logs).toEqual([])
+})
+
+const LOADED_FAILURES: [string, Answer, string][] = [
+  ['fails', exited(1, '', 'claude-errands: git in /plugin failed: fatal: Needed a single revision\n'), 'claude-errands: could not record the loaded copy: git in /plugin failed: fatal: Needed a single revision'],
+  ['fails with nothing on stderr', exited(1, ''), 'claude-errands: could not record the loaded copy: cli.ts loaded exited 1 with nothing on stderr'],
+  ['cannot start', { deny: 'spawn node ENOENT' }, 'claude-errands: could not record the loaded copy: $.process.run: spawn node ENOENT'],
+]
+
+for (const [how, answer, logged] of LOADED_FAILURES) {
+  test(`a record of the loaded copy that ${how} is logged, and the footer checks as before`, async ($, on) => {
+    const { runs, logs } = await startSession($, on, [ONE_OPEN], { loaded: answer })
+
+    expect(logs).toEqual([logged])
+    expect(runs).toHaveLength(1)
+    await expectOpenLine($, ONE_OPEN_LINE, ['↗ Work with Codex'])
+  })
+}

@@ -4,6 +4,23 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.5
+
+### Added
+- `send <brief> --after <job id>` queues a brief behind a job, for that job's session. The footer mod runs the new `drain` command after each timed check. `drain` sends a queued job once the job before it ends `completed` with nothing outside its allow-list, and otherwise settles it `abandoned`, naming that job; the job behind it follows on the next drain. `send --after` refuses to queue behind a job whose recorded outcome would stop the list. Only the Claude Code process that queued a job sends it. `wait` and `abandon` take a queued job. A queued Codex job runs with Claude's permission mode at the time `send --after` ran, while Claude's newest mode record still shows that mode for the same process. See "Queued jobs" in `docs/REFERENCE.md`.
+- After Claude edits a project file, the footer mod adds a line after the edit's result for each idle Codex, pi or omp session with no job from that Claude session. The line asks Claude to send the session its next part, or to say in one line why there is none. Each session comes up once per newest job from that Claude session, and again after `/clear`. See "Agent sessions in the same folder" in `docs/REFERENCE.md`.
+- `nearby --session <Claude session id>` lists, for each idle session, how many jobs from that Claude session are still open and the id of the newest.
+- `loaded` records which copy of the plugin a Claude Code process loaded. The footer mod runs it when a session starts and at each `/reload-plugins` that changed the mod. It writes `loaded/<Claude pid>.json` in the state directory: the process id and start time, the plugin folder, its version and, in a git checkout, the commit and the paths `git status` lists. See "Troubleshooting" in the README.
+- The `brief` skill covers gitignored dependencies such as `node_modules`: a worktree the agent creates lacks them, so the brief's `Rules` should say how the agent gets them before it runs the tests.
+
+### Changed
+- Claude hands out every part at the split: it sends each agent's first brief and queues the rest behind it.
+- `nearby` prints its JSON only with `--session`, and takes exactly one of `--session` and `--quiet`.
+
+### Fixed
+- `send` settles a job `refused` with an error naming the lock file when a worktree's lock file names no job. It used to leave the job `sending` with no outcome, and a queued job stuck there for good.
+- Two `send`s at once to a worktree whose last job had ended could both take it. Claims of a worktree now take turns, so one takes it and `send` refuses the other, naming that job.
+
 ## 2026.12.4
 
 ### Fixed

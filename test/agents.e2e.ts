@@ -14,6 +14,8 @@ type Root = { dir: string; state: string; live: string; work: string; codexHome:
 type Tui = { agent: Agent; root: Root; child: ChildProcess; pid: number; socket: string; hello: Hello; startupMs: number }
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
+// The Claude session nearby lists jobs for, as the mod passes its own.
+const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
 const EXTENSION = join(import.meta.dirname, '..', 'pi', 'claude-errands.ts')
 const PROBE = join(import.meta.dirname, 'agents-e2e-probe.ts')
 const SUN_PATH_BYTES = 104
@@ -327,7 +329,7 @@ const lifecycle = async (agent: Agent): Promise<void> => {
       return reply.status === 'working' ? reply : undefined
     })
     assert.ok(working.turnStartedAt !== null && working.turnStartedAt >= typedAt && new Date(working.turnStartedAt).toISOString() === working.turnStartedAt, `turnStartedAt ${working.turnStartedAt} is not an ISO time after ${typedAt}`)
-    const listedWorking = await cli(root, 'nearby', root.work)
+    const listedWorking = await cli(root, 'nearby', root.work, '--session', CLAUDE_SESSION)
     assert.deepEqual(JSON.parse(listedWorking.stdout).sessions.map((session: { status: string; turnStartedAt: string }) => [session.status, session.turnStartedAt]), [['working', working.turnStartedAt]])
     let ended = 'the run ended on its own'
     // A one-word reply took omp's default model 4 minutes and a dozen tool-using turns once, so the run gets 6.
@@ -363,10 +365,10 @@ const sharedAndKilled = async (): Promise<void> => {
   const daemon = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)', '--', '--managed-daemon'], { argv0: join(daemonDir, 'codex'), stdio: 'ignore' })
   started.push(daemon)
   await sleep(500)
-  const near = await cli(root, 'nearby', root.work)
+  const near = await cli(root, 'nearby', root.work, '--session', CLAUDE_SESSION)
   assert.equal(near.code, 0, near.stderr)
   assert.deepEqual(JSON.parse(near.stdout), {
-    sessions: [omp, pi].map(tui => ({ agent: tui.agent, id: `${tui.agent}:${tui.hello.sessionId}`, name: null, cwd: root.work, relativeCwd: '.', status: 'idle', turnStartedAt: null })),
+    sessions: [omp, pi].map(tui => ({ agent: tui.agent, id: `${tui.agent}:${tui.hello.sessionId}`, name: null, cwd: root.work, relativeCwd: '.', status: 'idle', turnStartedAt: null, jobs: { open: 0, last: null } })),
     failed: [{ check: 'codex', reason: `expected one codex-daemon socket held by process ${daemon.pid}, found []` }],
   })
   daemon.kill('SIGKILL')

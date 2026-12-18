@@ -2,7 +2,7 @@
 // ABOUTME: client message id, and reports the state of the turn that job started.
 import { isDeepStrictEqual } from 'node:util'
 import type { JobSettings, SandboxPolicy } from './access.ts'
-import { droppedSettings, loadJob, needsRestore, pendingSettings, recordSettings, withSettingsLock, type StoredJob } from './job.ts'
+import { droppedSettings, loadJob, loadSentJob, needsRestore, pendingSettings, recordSettings, withSettingsLock, type SentJob } from './job.ts'
 import { Daemon, DaemonCallError, discoverDaemon, type RawThread, type RawTurn } from './daemon.ts'
 import { SendRefusedError, TargetClosedError, type SendAccess, type SettingsChange, type EndedTurn, type Target, type TargetActivity, type Transport, type TurnState } from './transport.ts'
 
@@ -85,7 +85,7 @@ const undoJob = (current: JobSettings, prior: JobSettings, applied: JobSettings)
 
 // A resume loads the thread and starts its queue. A reload already resets the sandbox.
 const restore = async (connection: Daemon | undefined, id: string, onFailure: 'retry' | 'drop' = 'retry'): Promise<void> => {
-  const { target, settings } = loadJob(id)
+  const { target, settings } = loadSentJob(id)
   if (!needsRestore(settings)) return
   const { prior, applied } = settings
   try {
@@ -117,7 +117,7 @@ const restore = async (connection: Daemon | undefined, id: string, onFailure: 'r
     : undefined)
 }
 
-const restoreIfEnded = async (codex: Daemon, job: StoredJob, caller: 'send' | 'targets'): Promise<void> => {
+const restoreIfEnded = async (codex: Daemon, job: SentJob, caller: 'send' | 'targets'): Promise<void> => {
   if (job.outcome === null) {
     const state = await pollThread(codex, job.target, job.id)
     if (state.kind !== 'ended') {
@@ -147,7 +147,7 @@ const requireOpenJob = (target: string, id: string): void => {
   }
 }
 
-const prepare = async (codex: Daemon, target: string, id: string, access: SendAccess): Promise<SettingsChange> => {
+const prepare = async (codex: Daemon, target: string, id: string, access: SendAccess, onSandbox: (sandbox: SandboxPolicy) => void): Promise<SettingsChange> => {
   let status = await codex.threadStatus(target)
   if (status === 'notLoaded') throw new TargetClosedError(target)
   const pending = pendingSettings(target)
@@ -173,7 +173,7 @@ const prepare = async (codex: Daemon, target: string, id: string, access: SendAc
     throw error
   })
   const dropped = droppedSettings(target)
-  let checked
+  let checked: Awaited<ReturnType<typeof readSettings>> | undefined
   if (dropped.length) {
     status = await codex.threadStatus(target)
     if (status === 'notLoaded') throw new TargetClosedError(target)
@@ -190,18 +190,27 @@ const prepare = async (codex: Daemon, target: string, id: string, access: SendAc
       if (fields.length) throw new Error(`dropped job ${job.id} still holds ${fields.join(', ')}. ${manual}`)
     }
   }
-  if (access.decide === null) return { kind: 'unchanged', reason: 'No Claude permission mode is known for this send.' }
-  if (status !== 'idle') return { kind: 'unchanged', reason: `Thread status is ${status}.` }
+  // A job can keep the thread's settings without a mode or while queued. A missing
+  // sandbox description must not prevent delivery when no settings change is needed.
+  const unchanged = async (reason: string): Promise<SettingsChange> => {
+    const read = checked ?? await readSettings().catch(() => undefined)
+    if (read?.kind === 'known') onSandbox(read.settings.sandbox)
+    return { kind: 'unchanged', reason }
+  }
+  const { decide } = access
+  if (typeof decide !== 'function') return unchanged(decide.reason)
+  if (status !== 'idle') return unchanged(`Thread status is ${status}.`)
   const queue = await codex.queueList(target)
-  if (queue.length !== 0) return { kind: 'unchanged', reason: `Thread queue length is ${queue.length}.` }
+  if (queue.length !== 0) return unchanged(`Thread queue length is ${queue.length}.`)
   status = await codex.threadStatus(target)
   if (status === 'notLoaded') throw new TargetClosedError(target)
-  if (status !== 'idle') return { kind: 'unchanged', reason: `Thread status is ${status}.` }
+  if (status !== 'idle') return unchanged(`Thread status is ${status}.`)
   const read = checked ?? await readSettings()
   if (read.kind === 'unrecognised') return { kind: 'unchanged', reason: read.reason }
   const { sandbox, approvalPolicy, approvalsReviewer } = read.settings
   const prior = structuredClone({ sandbox, approvalPolicy, approvalsReviewer })
-  const decision = access.decide(read.settings)
+  const decision = decide(read.settings)
+  onSandbox(decision.kind === 'widen' ? decision.settings.sandbox : prior.sandbox)
   if (decision.kind === 'unchanged') return decision
   const applied = decision.settings
   requireOpenJob(target, id)
@@ -221,7 +230,7 @@ const send = async (target: string, jobId: string, text: string, access: SendAcc
   const codex = await daemon()
   let change: SettingsChange
   try {
-    change = await prepare(codex, target, jobId, access)
+    change = await prepare(codex, target, jobId, access, sandbox => { text = access.messageForSandbox(sandbox) })
   } catch (error) {
     if (error instanceof TargetClosedError || error instanceof SendRefusedError) throw error
     throw new SendRefusedError(`thread ${target} refused job ${jobId} because ${message(error)}`)
@@ -237,11 +246,11 @@ const send = async (target: string, jobId: string, text: string, access: SendAcc
   return change
 }
 
-export const restoreSettings = async (job: StoredJob, mode: 'restore' | 'targets' | 'finalAttempt' = 'restore'): Promise<void> => {
+export const restoreSettings = async (job: SentJob, mode: 'restore' | 'targets' | 'finalAttempt' = 'restore'): Promise<void> => {
   if (job.transport !== 'codex') return
   try {
     await withSettingsLock(job.target, job.id, async () => {
-      const current = loadJob(job.id)
+      const current = loadSentJob(job.id)
       if (!needsRestore(current.settings)) return
       if (mode === 'targets') await restoreIfEnded(await daemon(), current, 'targets')
       else await restore(undefined, current.id, mode === 'finalAttempt' ? 'drop' : 'retry')

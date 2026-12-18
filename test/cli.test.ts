@@ -8,7 +8,8 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
-const USAGE = 'claude-errands: usage: cli.ts send <brief> [--target <id>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] | targets | nearby <dir> [--quiet] | abandon <jobId> | setup-pi\n'
+const USAGE = 'claude-errands: usage: cli.ts send <brief> [--target <id> | --after <jobId>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | setup-pi\n'
+const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
 
 const scratch = (t: TestContext): string => {
   const dir = mkdtempSync(join(tmpdir(), 'claude-errands-cli-'))
@@ -23,6 +24,24 @@ const cliIn = (t: TestContext, home: string, ...args: string[]) =>
     env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: join(home, 'state'), CLAUDE_CODE_SESSION_ID: 'test-session' }, encoding: 'utf8', timeout: 10_000,
   })
 
+test('loaded records the plugin folder under the parent pid', t => {
+  const home = scratch(t)
+  const result = cliIn(t, home, 'loaded')
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, '')
+  assert.equal(result.stderr, '')
+  const record = join(home, 'state', 'claude-errands', 'loaded', `${process.pid}.json`)
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).folder, join(import.meta.dirname, '..'))
+})
+
+test('loaded refuses positional arguments and options', t => {
+  for (const args of [['extra'], ['--timeout', '110']]) {
+    const result = cli(t, 'loaded', ...args)
+    assert.equal(result.status, 1)
+    assert.equal(result.stderr, USAGE)
+  }
+})
+
 test('nearby --quiet exits 2 with no stdout when no managed daemon runs and no pi or omp session listens', t => {
   const result = cli(t, 'nearby', import.meta.dirname, '--quiet')
   assert.equal(result.status, 2, result.stderr)
@@ -31,7 +50,7 @@ test('nearby --quiet exits 2 with no stdout when no managed daemon runs and no p
 })
 
 test('nearby prints no sessions and no failed checks when no managed daemon runs and live/ does not exist', t => {
-  const result = cli(t, 'nearby', import.meta.dirname)
+  const result = cli(t, 'nearby', import.meta.dirname, '--session', CLAUDE_SESSION)
   assert.equal(result.status, 0, result.stderr)
   assert.equal(result.stdout, '{"sessions":[],"failed":[]}\n')
   assert.equal(result.stderr, '')
@@ -42,7 +61,7 @@ test('nearby reports the pi/omp check as failed when live/ is readable by other 
   const live = join(home, 'state', 'claude-errands', 'live')
   mkdirSync(live, { recursive: true, mode: 0o755 })
   const uid = process.getuid?.()
-  const result = cliIn(t, home, 'nearby', import.meta.dirname)
+  const result = cliIn(t, home, 'nearby', import.meta.dirname, '--session', CLAUDE_SESSION)
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(JSON.parse(result.stdout), {
     sessions: [], failed: [{ check: 'pi/omp', reason: `${live} must be a directory owned by uid ${uid} with mode 700; it is a directory owned by uid ${uid} with mode 755` }],
@@ -80,13 +99,24 @@ test('nearby --quiet reports a missing directory on stderr and exits 1', t => {
 })
 
 for (const args of [['targets'], ['send', 'brief.md'], ['wait', 'job-id'], ['abandon', 'job-id'], ['setup-pi']]) {
-  test(`${args[0]} rejects --quiet with usage`, t => {
-    const result = cli(t, ...args, '--quiet')
-    assert.equal(result.status, 1)
-    assert.equal(result.stdout, '')
-    assert.equal(result.stderr, USAGE)
-  })
+  for (const option of [['--quiet'], ['--session', CLAUDE_SESSION]]) {
+    test(`${args[0]} rejects ${option[0]} with usage`, t => {
+      const result = cli(t, ...args, ...option)
+      assert.equal(result.status, 1)
+      assert.equal(result.stdout, '')
+      assert.equal(result.stderr, USAGE)
+    })
+  }
 }
+
+test('nearby takes exactly one of --session and --quiet, and a --session that is a Claude session id', t => {
+  for (const options of [[], ['--quiet', '--session', CLAUDE_SESSION]]) {
+    const result = cli(t, 'nearby', import.meta.dirname, ...options)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', USAGE])
+  }
+  const result = cli(t, 'nearby', import.meta.dirname, '--session', 'test-session')
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', 'claude-errands: --session "test-session" is not a Claude session id\n'])
+})
 
 test('settings reports distinguish pending and finished restores from an unchanged job', async () => {
   const { settingsReport } = await import('../src/cli.ts')

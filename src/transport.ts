@@ -1,12 +1,17 @@
 // ABOUTME: The two operations that differ per coding agent: deliver a job's text to a live session,
 // ABOUTME: and report what state that job's turn is in. Everything else in claude-errands is agent-agnostic.
-import type { DecideAccess, JobSettings } from './access.ts'
+import type { AccessDecision, DecideAccess, JobSettings, SandboxPolicy } from './access.ts'
 
 export type SettingsChange =
   | { kind: 'unchanged'; reason: string }
   | { kind: 'widened'; prior: JobSettings; applied: JobSettings }
 
-export type SendAccess = { decide: DecideAccess | null; beforeWiden: (prior: JobSettings, applied: JobSettings) => void }
+export type SendAccess = {
+  // How the job's settings follow Claude's permission mode, or why the job runs under the thread's own settings.
+  decide: DecideAccess | Extract<AccessDecision, { kind: 'unchanged' }>
+  messageForSandbox: (sandbox: SandboxPolicy) => string
+  beforeWiden: (prior: JobSettings, applied: JobSettings) => void
+}
 
 // userIntervened: the person typed into the session during the job's run; only pi and omp can tell, and they report it, nothing more.
 // resumedAfterRestart: a Codex daemon restart interrupted the job's turn and Codex continued the work in another turn, the one reported here.

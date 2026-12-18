@@ -6,13 +6,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import type { JobMode, SandboxPolicy } from './access.ts'
 import type { Workspace } from './brief.ts'
 import { branchesAhead, captureBaseline, type Baseline, type ChangeReport } from './changes.ts'
 import type { SettingsChange } from './transport.ts'
 import type { OutcomeKind } from './outcome.ts'
 
-// refused: send gave up before thread/queue/add was called, so the thread never had the job.
-export type Delivery = 'sending' | 'sent' | 'unknown' | 'refused'
+// queued: send --after recorded the job to go out once the job before it ends; nothing has been sent, and a queued job
+// settled before it was sent keeps it. refused: send gave up before thread/queue/add was called, so the thread never had the job.
+export type Delivery = 'queued' | 'sending' | 'sent' | 'unknown' | 'refused'
+export type SentDelivery = Exclude<Delivery, 'queued'>
 // userIntervened: present when the person typed into a pi or omp session during the job's run.
 // resumedAfterRestart: present when a Codex daemon restart interrupted the job's turn and Codex continued it in another.
 export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | null; error: string | null; changes: ChangeReport | null; capturedAt: string; userIntervened?: true; resumedAfterRestart?: true }
@@ -20,9 +23,20 @@ export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | 
 export type StoredOutcome = Omit<Outcome, 'kind'> & { kind: Outcome['kind'] | 'done' | 'question' | 'declined' | 'unclassified' }
 // message: the exact text the agent is sent. A pi or omp session reads it from this record, never from its socket.
 export type Job = {
-  id: string; transport: 'codex' | 'pi' | 'omp'; target: string; message: string; briefPath: string; briefCopy: string
+  id: string; transport: 'codex' | 'pi' | 'omp'; target: string; message: string; briefPath: string; briefCopy: string; blockedGitDir?: string
   workspace: { kind: 'existing' } | { kind: 'create'; repo: string }; worktree: string; branch: string; baseline: Baseline; allowedPaths: string[]
-  sessionId: string | null; sentAt: string; delivery: Delivery; outcome: Outcome | null
+  sessionId: string | null; sentAt: string; delivery: SentDelivery; outcome: Outcome | null
+}
+
+// Claude's permission mode when send --after queued the job, read as send reads it, or why it was not known.
+export type QueueAccess = { kind: 'known'; mode: JobMode; networkAllowed: boolean } | { kind: 'unknown'; reason: string }
+
+// A job send --after recorded to go out once the job named by after ends. It holds no worktree, branch or baseline:
+// those are taken when the job is sent. target is the earlier job's. claudePid is the Claude process that queued it,
+// whose own drain alone sends it.
+export type QueuedJob = {
+  id: string; transport: Job['transport']; target: string; briefPath: string; briefCopy: string; sessionId: string
+  delivery: 'queued'; after: string; queuedAt: string; claudePid: number; access: QueueAccess; outcome: Outcome | null
 }
 
 type Widened = Extract<SettingsChange, { kind: 'widened' }>
@@ -36,10 +50,14 @@ export const needsRestore = (settings: RecordedSettings | undefined): settings i
   settings?.kind === 'widened' && settings.restoredAt === null && settings.droppedAt === undefined
 
 export type WrittenJob = Job & { settings: RecordedSettings }
-export type StoredJob = Omit<Job, 'outcome'> & { outcome: StoredOutcome | null; settings?: RecordedSettings }
+// A job send ran for, as stored. Records written before queued jobs existed are all of this kind.
+export type SentJob = Omit<Job, 'outcome'> & { outcome: StoredOutcome | null; settings?: RecordedSettings }
+export type StoredJob = SentJob | QueuedJob
 
 export const stateDir = (): string => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'claude-errands')
 const jobsDir = (): string => join(stateDir(), 'jobs')
+// One empty file per job waiting in the queue, so a drain lists these instead of every job record.
+const queueDir = (): string => join(stateDir(), 'queue')
 const targetsDir = (): string => join(stateDir(), 'targets')
 
 // Mode 600: a job record holds the message a pi or omp session runs, so only this user may read or replace it.
@@ -62,6 +80,21 @@ const writeRecord = (job: StoredJob): void => {
 
 export const saveJob: (job: WrittenJob) => void = writeRecord
 
+// The record comes first: a queue entry always has one.
+export const saveQueuedJob = (job: QueuedJob): void => {
+  writeRecord(job)
+  mkdirSync(queueDir(), { recursive: true })
+  writeFileSync(join(queueDir(), job.id), '', { mode: 0o600, flag: 'wx' })
+}
+
+export const queueEntries = (): string[] => existsSync(queueDir()) ? readdirSync(queueDir()) : []
+
+// Forced, as two drains may both find an entry whose job has left the queue.
+export const removeQueueEntry = (id: string): void => rmSync(join(queueDir(), id), { force: true })
+
+// A queued job that has not been sent or settled.
+export const waitsInQueue = (job: StoredJob): job is QueuedJob => job.delivery === 'queued' && job.outcome === null
+
 const lockWait = new Int32Array(new SharedArrayBuffer(4))
 
 const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undefined): boolean => {
@@ -77,8 +110,21 @@ const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undef
   }
 }
 
+const notSent = (job: QueuedJob): Error => new Error(`job ${job.id} is queued behind job ${job.after} and has not been sent`)
+
+// Edits a job send ran for; a queued record holds none of what these edits change.
+const updateSentJob = (id: string, change: (current: SentJob) => SentJob | undefined): boolean =>
+  updateJob(id, current => {
+    if (current.delivery === 'queued') throw notSent(current)
+    return change(current)
+  })
+
+export const recordCommitNote = (id: string, blockedGitDir: string, message: string): void => {
+  updateSentJob(id, current => ({ ...current, blockedGitDir, message }))
+}
+
 export const recordDelivery = (id: string, delivery: 'sent' | 'unknown'): void => {
-  updateJob(id, current => ({ ...current, delivery }))
+  updateSentJob(id, current => ({ ...current, delivery }))
 }
 
 export const loadJob = (id: string): StoredJob => {
@@ -90,32 +136,42 @@ export const loadJob = (id: string): StoredJob => {
   return job
 }
 
+export const loadSentJob = (id: string): SentJob => {
+  const job = loadJob(id)
+  if (job.delivery === 'queued') throw notSent(job)
+  return job
+}
+
 type SettingsEdit = (current: RecordedSettings | undefined) => RecordedSettings | undefined
 
 export const recordSettings = (id: string, edit: RecordedSettings | SettingsEdit): void => {
-  updateJob(id, current => {
+  updateSentJob(id, current => {
     const settings = typeof edit === 'function' ? edit(current.settings) : edit
     return settings && { ...current, settings }
   })
 }
 
-const storedJobs = (): StoredJob[] => {
+export const storedJobs = (): StoredJob[] => {
   if (!existsSync(jobsDir())) return []
   return readdirSync(jobsDir()).filter(name => name.endsWith('.json'))
     .map(name => loadJob(name.slice(0, -'.json'.length)))
 }
 
-export const pendingSettings = (target?: string): StoredJob[] =>
-  storedJobs().filter(job => job.transport === 'codex' && (target === undefined || job.target === target)
-    && needsRestore(job.settings))
+export const pendingSettings = (target?: string): SentJob[] =>
+  storedJobs().filter((job): job is SentJob => job.delivery !== 'queued' && job.transport === 'codex'
+    && (target === undefined || job.target === target) && needsRestore(job.settings))
 
 export const droppedSettings = (target: string) =>
-  storedJobs().flatMap(({ transport, target: thread, id, settings }) =>
-    transport === 'codex' && thread === target && settings?.kind === 'widened' && settings.droppedAt !== undefined
-      ? [{ id, prior: settings.prior, applied: settings.applied }] : [])
+  storedJobs().flatMap(job => {
+    if (job.delivery === 'queued') return []
+    const { transport, target: thread, id, settings } = job
+    return transport === 'codex' && thread === target && settings?.kind === 'widened' && settings.droppedAt !== undefined
+      ? [{ id, prior: settings.prior, applied: settings.applied }] : []
+  })
 
-export const openJobFor = (worktree: string): StoredJob | undefined =>
-  storedJobs().find(job => job.worktree === worktree && job.outcome === null)
+// A queued job holds no worktree until it is sent.
+export const openJobFor = (worktree: string): SentJob | undefined =>
+  storedJobs().find((job): job is SentJob => job.delivery !== 'queued' && job.worktree === worktree && job.outcome === null)
 
 // The repository root at path, resolved through the filesystem; noun names the brief field in errors.
 const repositoryRoot = (noun: string, path: string): string => {
@@ -138,7 +194,7 @@ export const canonicalWorktree = (workspace: { worktree: string; branch: string 
 }
 
 // Where git keeps a repository's branches and its worktrees' registrations; a linked worktree's lies outside it.
-const commonGitDir = (dir: string): string =>
+export const commonGitDir = (dir: string): string =>
   realpathSync(execFileSync('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' }).trim())
 
 // A brief's workspace with its paths made canonical and checked, ready to be recorded and locked.
@@ -211,24 +267,38 @@ export const rememberedTarget = (sessionId: string): string | undefined => {
 
 // A job's outcome is written once. Returns false, and leaves the record alone, when one is already stored.
 // A job still marked sending takes deliveryIfSending: a turn that ended proves it arrived, a refusal proves it did not, and an abandon proves neither.
-export const settleJob = (id: string, outcome: Outcome, deliveryIfSending: Delivery): boolean =>
-  updateJob(id, current => {
+export const settleJob = (id: string, outcome: Outcome, deliveryIfSending: SentDelivery): boolean =>
+  updateSentJob(id, current => {
     if (current.outcome !== null) return undefined
     return { ...current, delivery: current.delivery === 'sending' ? deliveryIfSending : current.delivery, outcome }
   })
+
+// Settles a job only while it waits in the queue, then removes its entry. False when it was sent or settled first.
+export const settleQueued = (id: string, outcome: Outcome): boolean => {
+  const settled = updateJob(id, current => waitsInQueue(current) ? { ...current, outcome } : undefined)
+  if (settled) removeQueueEntry(id)
+  return settled
+}
+
+// Replaces a queued job's record with its sending record in one write, made only while the job still waits in the queue,
+// so of two drains one sends it. False when the job was sent or settled first. Its queue entry stays for the caller to remove.
+export const promoteQueued = (job: WrittenJob): boolean => updateJob(job.id, current => waitsInQueue(current) ? job : undefined)
 
 const locksDir = (): string => join(stateDir(), 'locks')
 const lockPath = (worktree: string): string => join(locksDir(), `${createHash('sha256').update(worktree).digest('hex')}.json`)
 
 // A nonempty directory cannot replace another nonempty directory. Each owner has a unique
 // marker so concurrent recovery can only remove the marker of the process that died.
-const directoryLock = (kind: 'thread' | 'job', key: string, id: string, seconds: number) => {
+const directoryLock = (kind: 'thread' | 'job' | 'worktree', key: string, id: string, seconds: number) => {
   mkdirSync(locksDir(), { recursive: true })
   const lock = join(locksDir(), `${kind}-${createHash('sha256').update(key).digest('hex')}`)
   const marker = `${process.pid}-${randomUUID()}`
   const claim = join(locksDir(), marker)
-  const context = kind === 'thread' ? `thread ${key} job ${id}` : `job ${id}`
-  const name = kind === 'thread' ? 'settings lock' : 'record lock'
+  const { context, name } = {
+    thread: { context: `thread ${key} job ${id}`, name: 'settings lock' },
+    job: { context: `job ${id}`, name: 'record lock' },
+    worktree: { context: `worktree ${key} job ${id}`, name: 'claim lock' },
+  }[kind]
   mkdirSync(claim)
   let acquired = false
 
@@ -280,11 +350,34 @@ export const withSettingsLock = async <T>(target: string, id: string, run: () =>
   }
 }
 
-// Reserves a worktree for a job with an exclusive create, so two concurrent sends cannot both take it.
-// Returns the id of the job that holds it, or undefined when the claim succeeded. A holder whose job has an
-// outcome, or no record, has released it.
+// The job a worktree lock names. Lock files are written only by claimWorktree, so any other content is a fault to report.
+const lockHolder = (path: string): string => {
+  const text = readFileSync(path, 'utf8')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    parsed = undefined
+  }
+  const jobId = typeof parsed === 'object' && parsed !== null && 'jobId' in parsed ? parsed.jobId : undefined
+  if (typeof jobId !== 'string') throw new Error(`lock ${path} does not name a job: ${JSON.stringify(text)}`)
+  return jobId
+}
+
+// Reserves a worktree for a job. Claims of one worktree take turns under its claim lock, so of two sends that find its holder
+// released only one takes it, and none reads a lock file another is writing or removing. Returns the id of the job that holds
+// it, or undefined when the claim succeeded. A holder whose job has an outcome, or no record, has released it.
 export const claimWorktree = (worktree: string, jobId: string): string | undefined => {
-  mkdirSync(locksDir(), { recursive: true })
+  const lock = directoryLock('worktree', worktree, jobId, 5)
+  try {
+    for (const delay of lock.acquire()) Atomics.wait(lockWait, 0, 0, delay)
+    return claimHeldWorktree(worktree, jobId)
+  } finally {
+    lock.release()
+  }
+}
+
+const claimHeldWorktree = (worktree: string, jobId: string): string | undefined => {
   const path = lockPath(worktree)
   for (;;) {
     try {
@@ -293,11 +386,11 @@ export const claimWorktree = (worktree: string, jobId: string): string | undefin
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
     }
-    // Lock files are written only here.
-    const holder = (JSON.parse(readFileSync(path, 'utf8')) as { jobId: string }).jobId
-    const holderOpen = existsSync(join(jobsDir(), `${holder}.json`)) && loadJob(holder).outcome === null
+    const holder = lockHolder(path)
+    // A claim is made only for a job already recorded as sent, and a sent record never goes back to queued.
+    const holderOpen = existsSync(join(jobsDir(), `${holder}.json`)) && loadSentJob(holder).outcome === null
     if (holderOpen) return holder
-    // Released: remove it and try again, since another sender may be racing for the same release.
+    // Released: remove it and take it.
     rmSync(path, { force: true })
   }
 }
@@ -313,6 +406,22 @@ export const recordedWorkspace = (workspace: ResolvedWorkspace): Pick<Job, 'work
 const within = (outer: string, inner: string): boolean => {
   const path = relative(outer, inner)
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+}
+
+// Compare canonical paths. Each writable root protects its own .git tree.
+const commitRestriction = (cwd: string, sandbox: SandboxPolicy | undefined, git: string): string | undefined => {
+  if (sandbox?.type === 'readOnly') return git
+  // External sandboxes do not describe their filesystem rules.
+  if (sandbox?.type !== 'workspaceWrite') return undefined
+  const writable = [cwd, ...sandbox.writableRoots].some(root => within(root, git) && !within(join(root, '.git'), git))
+  return writable ? undefined : git
+}
+
+export const blockedGitDir = (cwd: string, sandbox: SandboxPolicy | undefined, commonDir: string): string | undefined => {
+  const policy = sandbox?.type === 'workspaceWrite'
+    ? { ...sandbox, writableRoots: sandbox.writableRoots.filter(root => existsSync(root)).map(root => realpathSync(root)) }
+    : sandbox
+  return commitRestriction(realpathSync(cwd), policy, realpathSync(commonDir))
 }
 
 // Whether a thread working in cwd is working on this worktree: the same directory, or one inside it.
@@ -356,7 +465,7 @@ export const firstStep = (job: Pick<Job, 'workspace' | 'branch' | 'worktree' | '
 }
 
 // What is wrong with the worktree a create job's agent was to make, checked when the turn ends; empty when nothing is.
-export const createdWorktreeProblems = (job: StoredJob): string[] => {
+export const createdWorktreeProblems = (job: SentJob): string[] => {
   switch (job.workspace.kind) {
     case 'existing': return []
     case 'create': {

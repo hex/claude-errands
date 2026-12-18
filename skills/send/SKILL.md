@@ -20,11 +20,32 @@ description: Use when handing a written brief to the user's live Codex, pi or om
 
 Whatever the outcome, tell the user first if `Outside allow-list` lists any path. `Brought in from <branch> at <commit>` lists files that came with another branch's commits, through a rebase or merge, and that the agent left as that branch has them. Check that the brief asked for that branch to be rebased in or merged; if it did not, tell the user as you would for `Outside allow-list`. claude-errands never undoes the agent's work; you undo it only when the user asks.
 
+When `wait` says `The agent could not commit because its sandbox cannot write <dir>`, check the final answer against the diff. For finished work, commit each listed change set yourself in the job's worktree before merging. Stage only the listed changes and include the footer `Claude-Errands-Job: <job id>` in each commit.
+
 Do not edit a job's worktree while the job is open. claude-errands reports every change there as the agent's.
+
+## More than one brief for one agent
+
+When the plan gives an agent more than one part, send every brief at the split. Send the first with `--target`, then queue each later one behind the job before it: `$ERRANDS send <brief.md> --after <previous job id>`. It prints the queued job's id, and the job goes to the same session as the job it follows. Run `--after` from a Bash command in this Claude Code session; it refuses without one of Claude Code's permission mode records naming this process.
+
+Nothing reaches the session yet. The plugin's footer mod runs `$ERRANDS drain` after each timed check of the open sessions, and `drain` sends a queued job once the job before it ends `completed` with nothing outside its allow-list. Any other outcome stops the list: `drain` settles the queued job `abandoned` with `predecessor <id> ended <outcome>` or `predecessor <id> ended completed with changes outside its allow-list: <paths>`, and the job behind it the same way on the next drain. A queued job sits until this Claude's mod drains it, and only this Claude Code process drains it: if this Claude Code exits first, it never goes out.
+
+Wait on each queued job in the background as on any job. `wait` prints `Job <id> is queued behind job <job id>.` once, then waits for it to go out and end. To drop a queued job, run `$ERRANDS abandon <job id>`; it prints `Job <id> abandoned before it was sent.` and nothing reaches the session.
+
+A queued Codex job runs with the permission mode Claude had when you queued it, only while Claude's newest mode record shows that mode for this Claude Code process. Otherwise the outcome shows `Settings unchanged.` with one of these reasons, and the job ran with the thread's own settings:
+
+- `No Claude permission mode was known when job <id> was queued.`
+- `Claude's permission mode record for session <id> is gone.`
+- `Claude's newest permission mode record for session <id> is for process <pid>, not process <pid>, which queued job <id>.`
+- `Claude's permission mode changed from <mode> to <mode> after job <id> was queued.`
 
 Other output:
 
 - `still running`: the wait reached its time limit. Run `wait` again.
+- `still queued`: the wait reached its time limit before the job went out. Run `wait` again.
+- `Error: predecessor <id> ended ...` with outcome `abandoned`: the queued job never went out because the job before it did not end clean. Deal with that job first, then send this brief again if the work still needs it.
+- `a job queued behind <id> would never go out, so nothing was queued: predecessor <id> ended ...`: the job you named already has a recorded outcome other than clean, so `--after` queued nothing. Deal with that job first, then send this brief with `--target`, or with `--after` behind a job that is still open or ended clean.
+- `send --after needs ...` or `which this command does not run under`: `--after` ran outside a Bash command of this Claude Code session. Run it from one, or send the brief with `--target` once the job before it has ended.
 - `is waiting on an approval in the agent's pane`: tell the user that agent's pane needs them.
 - `wait` exits 3 with `has waited on an approval`: nobody answered for 5 polls. Tell the user the pane the message names needs them, or that the session may be closed if they no longer have that pane. The job is still open: run `wait <job id>` in the background again once they have answered.
 - `is queued behind a background job in session ...`: an omp run started a background job and waits for its result before it ends; the brief starts after that. Keep waiting. A background job stopped before it delivers its result, for example with `/jobs kill`, does not release the brief: it then starts only after the next prompt the user runs in that pane ends.
