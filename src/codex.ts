@@ -229,13 +229,23 @@ const prepare = async (codex: Daemon, target: string, id: string, access: SendAc
 const send = async (target: string, jobId: string, text: string, access: SendAccess): Promise<SettingsChange> => {
   const codex = await daemon()
   let change: SettingsChange
+  let built: string | undefined
   try {
-    change = await prepare(codex, target, jobId, access, sandbox => { text = access.messageForSandbox(sandbox) })
+    // prepare reports the sandbox before it changes any setting, so a job its sandbox cannot run is refused untouched.
+    change = await prepare(codex, target, jobId, access, sandbox => { built = access.messageForSandbox(sandbox) })
   } catch (error) {
     if (error instanceof TargetClosedError || error instanceof SendRefusedError) throw error
     throw new SendRefusedError(`thread ${target} refused job ${jobId} because ${message(error)}`)
   }
   try {
+    // Built here when the thread's settings could not be read. Nothing has reached the thread, so a failure here refuses the
+    // job.
+    try {
+      text = built ?? access.messageForSandbox(undefined)
+    } catch (error) {
+      if (error instanceof SendRefusedError) throw error
+      throw new SendRefusedError(`thread ${target} refused job ${jobId} because ${message(error)}`)
+    }
     requireOpenJob(target, jobId)
     await codex.queueAdd(target, text, jobId)
   } catch (error) {

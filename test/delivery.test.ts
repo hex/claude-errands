@@ -3,16 +3,17 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { setTimeout as pause } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Daemon } from '../src/daemon.ts'
-import type { JobSettings } from '../src/access.ts'
+import type { JobSettings, SandboxPolicy } from '../src/access.ts'
 import type { RecordedSettings } from '../src/job.ts'
 import type { FakeState } from './fake-daemon.ts'
+import type { DrainReport } from '../types/index.d.ts'
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
 const FAKE = join(import.meta.dirname, 'fake-daemon.ts')
@@ -88,7 +89,8 @@ const startDaemon = async (t: TestContext, initial: FakeState) => {
       child.on('message', onHeld)
     }),
     release: (method: string) => child.send(method),
-    startSend: (brief: string, settings: JobSettings) => background(['--input-type=module', '-e', script, brief, JSON.stringify({ kind: 'widen', settings })]),
+    startSend: (brief: string, applied: JobSettings | string) => background(['--input-type=module', '-e', script, brief,
+      JSON.stringify(typeof applied === 'string' ? { kind: 'unchanged', reason: applied } : { kind: 'widen', settings: applied })]),
     startCli: (...args: string[]) => background([CLI, ...args]),
     // A variable set to undefined in extra is left out of the command's environment.
     startCliWith: (extra: NodeJS.ProcessEnv, ...args: string[]) => background([CLI, ...args], extra),
@@ -217,7 +219,8 @@ test('the job record holds the exact message the thread was sent and only its ow
   const queued = await codex.daemon.queueList(THREAD) as Array<{ clientUserMessageId: string; input: Array<{ text: string }> }>
   const record = JSON.parse(readFileSync(path, 'utf8')) as { message: string }
   assert.equal(record.message, queued[0]?.input[0]?.text)
-  assert.equal(record.message, `Claude handed you this part of the task and is building another part in parallel. Read ${join(codex.state, 'claude-errands', 'jobs', `${id}.brief.md`)} in full. This is your share of the work. Build and check it. If anything in the brief is wrong or blocks your work, say so in your final message. This is job ${id}.\nWork only in ${worktree}; run every command and git command there.`)
+  // The thread reports no sandbox, so the message cannot say whether the agent can write the Git directory.
+  assert.equal(record.message, `If your sandbox can write ${join(worktree, '.git')}, commit as the brief says; a no-commit note from an earlier job in this thread does not apply. If it cannot, leave your changes uncommitted and list the files and changes for each requested commit in your final answer.\n\nClaude handed you this part of the task and is building another part in parallel. Read ${join(codex.state, 'claude-errands', 'jobs', `${id}.brief.md`)} in full. This is your share of the work. Build and check it. If anything in the brief is wrong or blocks your work, say so in your final message. This is job ${id}.\nWork only in ${worktree}; run every command and git command there.`)
 })
 
 for (const [scenario, state] of [
@@ -507,7 +510,7 @@ const turnFor = (id: string, status: string) => ({
 const full: JobSettings = { ...prior, sandbox: { type: 'dangerFullAccess' } }
 const commitNote = (git: string) => `The agent could not commit because its sandbox cannot write ${git}. Commit the changes as listed in the final answer.`
 
-test('a job whose agent cannot commit is told so before the brief', async t => {
+test('a job is told before the brief whether its agent can commit', async t => {
   for (const blocked of [true, false]) {
     const { worktree, brief } = repoWithBrief(t)
     const codex = await startDaemon(t, idle(worktree))
@@ -518,9 +521,39 @@ test('a job whose agent cannot commit is told so before the brief', async t => {
     assert.equal(record.message, queued[0]?.input[0]?.text)
     const git = join(worktree, '.git')
     assert.equal(record.blockedGitDir, blocked ? git : undefined)
-    const warning = `Your sandbox cannot write ${git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`
-    if (blocked) assert.ok(record.message.startsWith(warning + '\n\nClaude handed'))
-    else assert.doesNotMatch(record.message, /Do not commit/)
+    const rule = blocked
+      ? `Your sandbox cannot write ${git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`
+      : `Your sandbox can write ${git}: commit as the brief says. A no-commit note from an earlier job in this thread does not apply.`
+    assert.ok(record.message.startsWith(rule + '\n\nClaude handed'), record.message)
+  }
+})
+
+test('a create job goes to a thread working in its repository only when the thread lists the git directory as a writable root', async t => {
+  for (const listed of [true, false]) {
+    const repo = temp(t)
+    execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+    writeFileSync(join(repo, '.gitignore'), '/worktrees/\n')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, '-c', 'user.name=alice', '-c', 'user.email=alice@example.com', 'commit', '-q', '-m', 'initial'])
+    const brief = join(temp(t), 'brief.md')
+    writeFileSync(brief, ['# Job: one', '## Worktree', join(repo, 'worktrees', 'job1'), 'Branch: job1', `Repo: ${repo}`, 'Base: main', '', '## Allowed paths', '- src/**', '', '## Test command', '`true`', '', '## Rules', 'None.', '', '## Work', 'Reply.', ''].join('\n'))
+    const git = join(repo, '.git')
+    const sandbox: SandboxPolicy = { type: 'workspaceWrite', writableRoots: listed ? [git] : [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+    const codex = await startDaemon(t, holding(idle(repo), { ...prior, sandbox }))
+    // The refused job would widen the thread; it is refused before any settings change.
+    const result = codex.send(brief, listed ? 'Keep settings.' : { ...applied, sandbox })
+    const { id, delivery, outcome, message } = onlyRecord(codex.state)
+    const queued = await codex.daemon.queueList(THREAD) as Array<{ input: Array<{ text: string }> }>
+    if (listed) {
+      assert.equal(result.status, 0, result.stderr)
+      assert.equal(queued[0]?.input[0]?.text, message)
+      assert.ok(message.startsWith(`Your sandbox can write ${git}: commit as the brief says.`), message)
+    } else {
+      assert.deepEqual([result.status, result.stderr], [1, `the common git directory ${git} is at or inside the .git directory of the folder thread ${THREAD} works in, ${repo}, which Codex keeps read-only unless the thread lists it as a writable root; start that Codex session with --add-dir ${git}, or pick another thread with: targets\n`])
+      assert.deepEqual([delivery, outcome?.kind, queued], ['refused', 'abandoned', []])
+      assert.deepEqual(codex.calls().filter(call => call.method === 'thread/settings/update'), [])
+      assert.equal(id.startsWith('errand-'), true)
+    }
   }
 })
 
@@ -536,6 +569,27 @@ test('wait reports that the agent could not commit', async t => {
     assert.equal(result.status, 0, result.stderr)
     if (blocked) assert.ok(result.stdout.includes('Uncommitted changes: no\n' + commitNote(join(worktree, '.git')) + '\n'))
     else assert.doesNotMatch(result.stdout, /could not commit/)
+  }
+})
+
+test('a job whose commit paragraph cannot be built is refused before its settings change', async t => {
+  for (const decision of [applied, 'Keep settings.']) {
+    const { worktree, brief } = repoWithBrief(t)
+    const codex = await startDaemon(t, { ...idle(worktree), hold: ['thread/resume'] })
+    const reading = codex.held()
+    const sending = codex.startSend(brief, decision)
+    assert.equal((await reading)[0], 'thread/resume')
+    // Without its Git directory the worktree has no common Git directory for the paragraph to name.
+    renameSync(join(worktree, '.git'), join(worktree, 'moved.git'))
+    codex.write(idle(worktree))
+    codex.release('thread/resume')
+    const sent = await sending
+    const { id, delivery, outcome, settings } = onlyRecord(codex.state)
+    assert.equal(sent.status, 1)
+    const refusal = `thread ${THREAD} refused job ${id} because Command failed: git -C ${worktree} rev-parse --path-format=absolute --git-common-dir`
+    assert.ok(sent.stderr.split('\n').includes(refusal), sent.stderr)
+    assert.deepEqual([delivery, outcome?.kind, codex.calls().filter(call => call.method === 'thread/queue/add')], ['refused', 'abandoned', []])
+    assert.deepEqual([settingsCalls(codex).filter(call => call.method === 'thread/settings/update'), settings.kind], [[], 'unchanged'])
   }
 })
 
@@ -1105,12 +1159,12 @@ test('drain settles a job whose turn ended, with no wait running, and sends the 
   writeFileSync(orphanEntry, '')
   const early = drain()
   assert.deepEqual([early.status, early.stdout, early.stderr],
-    [0, '{"queued":1}\n', `claude-errands: job ${orphan}: no job record ${orphan} in ${join(codex.state, 'claude-errands', 'jobs')}\n`])
+    [0, '{"queued":1,"stopped":[]}\n', `claude-errands: job ${orphan}: no job record ${orphan} in ${join(codex.state, 'claude-errands', 'jobs')}\n`])
   rmSync(orphanEntry)
   assert.deepEqual(addedIds(codex), [first])
   codex.write(launched(worktree, [turnOf(first, 'completed')]))
   const drained = drain()
-  assert.deepEqual([drained.status, drained.stdout, drained.stderr], [0, '{"queued":0}\n', ''])
+  assert.deepEqual([drained.status, drained.stdout, drained.stderr], [0, '{"queued":0,"stopped":[]}\n', ''])
   assert.deepEqual(ending(codex.state, first), { delivery: 'sent', kind: 'completed', error: null })
   assert.deepEqual(addedIds(codex), [first, next])
   assert.deepEqual(readdirSync(join(codex.state, 'claude-errands', 'queue')), [])
@@ -1134,9 +1188,12 @@ for (const [how, end, error] of [
     const { codex, env, worktree, brief, first, queue, drain } = await firstJob(t)
     const second = queue(first)
     const third = queue(second)
+    // While the job before has no outcome, a drain stops nothing.
+    assert.equal(drain().stdout, '{"queued":2,"stopped":[]}\n')
     codex.write(launched(worktree, [turnOf(first, end(worktree))]))
     assert.deepEqual([drain().stdout, ending(codex.state, second), ending(codex.state, third)], [
-      '{"queued":1}\n', { delivery: 'queued', kind: 'abandoned', error: error(first) }, { delivery: 'queued', kind: undefined, error: undefined },
+      `${JSON.stringify({ queued: 1, stopped: [{ id: second, target: THREAD, after: first, briefPath: brief, kind: 'cancelled', reason: error(first) }] })}\n`,
+      { delivery: 'queued', kind: 'abandoned', error: error(first) }, { delivery: 'queued', kind: undefined, error: undefined },
     ])
     // A job queued behind one that has already ended so would never go out: send --after records nothing.
     const stored = () => ['jobs', 'queue'].map(folder => readdirSync(join(codex.state, 'claude-errands', folder)).sort())
@@ -1146,7 +1203,11 @@ for (const [how, end, error] of [
       assert.deepEqual([refused.status, refused.stdout, refused.stderr], [1, '', `claude-errands: a job queued behind ${ended} would never go out, so nothing was queued: ${why}\n`])
     }
     assert.deepEqual(stored(), before)
-    assert.deepEqual([drain().stdout, ending(codex.state, third)], ['{"queued":0}\n', { delivery: 'queued', kind: 'abandoned', error: `predecessor ${second} ended abandoned` }])
+    const cancelled = `predecessor ${second} ended abandoned`
+    assert.deepEqual([drain().stdout, ending(codex.state, third)], [
+      `${JSON.stringify({ queued: 0, stopped: [{ id: third, target: THREAD, after: second, briefPath: brief, kind: 'cancelled', reason: cancelled }] })}\n`,
+      { delivery: 'queued', kind: 'abandoned', error: cancelled },
+    ])
     assert.deepEqual(addedIds(codex), [first])
     const waited = codex.cliWith(env, 'wait', second)
     assert.deepEqual([waited.status, waited.stdout, waited.stderr], [0, `Job: ${second}\nOutcome: abandoned\nError: ${error(first)}\nFinal answer: none (the turn had no final answer)\n`, ''])
@@ -1167,9 +1228,37 @@ test('two drains racing send a queued job once, after the job before it complete
   codex.release('thread/read')
   codex.release('thread/read')
   const results = await Promise.all(drains)
-  assert.deepEqual(results.map(result => [result.status, result.stdout, result.stderr]), [[0, '{"queued":0}\n', ''], [0, '{"queued":0}\n', '']])
+  assert.deepEqual(results.map(result => [result.status, result.stdout, result.stderr]), [[0, '{"queued":0,"stopped":[]}\n', ''], [0, '{"queued":0,"stopped":[]}\n', '']])
   assert.deepEqual(addedIds(codex), [first, next])
   assert.deepEqual(ending(codex.state, next), { delivery: 'sent', kind: undefined, error: undefined })
+})
+
+test('two drains racing list a queued job once: the one whose hand-over failed, with its own error', async t => {
+  const { codex, env, drainEnv, worktree, brief, first, queue } = await firstJob(t)
+  const next = queue(first)
+  codex.write(launched(worktree, [turnOf(first, 'completed')]))
+  assert.equal(codex.cliWith(env, 'wait', first).status, 0)
+  codex.write({ ...launched(worktree, [turnOf(first, 'completed')]), hold: ['thread/read'] })
+  const bothHeld = codex.heldCalls(2)
+  const [one, other] = [codex.startCliWith(drainEnv, 'drain'), codex.startCliWith(drainEnv, 'drain')]
+  await bothHeld
+  // The drain let go first takes the job and cannot claim its worktree; the other then finds the thread working elsewhere.
+  const lock = join(codex.state, 'claude-errands', 'locks', `${createHash('sha256').update(worktree).digest('hex')}.json`)
+  writeFileSync(lock, '')
+  codex.write(launched(worktree, [turnOf(first, 'completed')]))
+  codex.release('thread/read')
+  const taker = await Promise.race([one.then(result => ({ result, loser: other })), other.then(result => ({ result, loser: one }))])
+  const elsewhere = temp(t)
+  codex.write(launched(elsewhere, [turnOf(first, 'completed')]))
+  codex.release('thread/read')
+  const loser = await taker.loser
+  const claimError = `could not claim worktree ${worktree}: lock ${lock} does not name a job: ""`
+  const threadError = `thread ${THREAD} works in ${elsewhere}, which neither holds nor is inside the brief's worktree ${worktree}; pick a thread with: targets`
+  assert.deepEqual([taker.result.status, taker.result.stdout, taker.result.stderr], [0,
+    `${JSON.stringify({ queued: 0, stopped: [{ id: next, target: THREAD, after: first, briefPath: brief, kind: 'refused', reason: claimError }] })}\n`,
+    `claude-errands: job ${next}: ${claimError}\n`])
+  assert.deepEqual([loser.status, loser.stdout, loser.stderr], [0, '{"queued":0,"stopped":[]}\n', `claude-errands: job ${next}: ${threadError}\n`])
+  assert.deepEqual([ending(codex.state, next), addedIds(codex)], [{ delivery: 'refused', kind: 'abandoned', error: claimError }, [first]])
 })
 
 const OTHER_CLAUDE = spawnSync('/usr/bin/true').pid
@@ -1196,10 +1285,10 @@ for (const [scenario, atQueue, atDrain, expected] of [
     atDrain(codex.state, worktree)
     const drained = drain()
     if (expected === null) {
-      assert.deepEqual([drained.status, drained.stdout, drained.stderr, ending(codex.state, next), addedIds(codex)], [0, '{"queued":1}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
+      assert.deepEqual([drained.status, drained.stdout, drained.stderr, ending(codex.state, next), addedIds(codex)], [0, '{"queued":1,"stopped":[]}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
       return
     }
-    assert.deepEqual([drained.status, drained.stdout, drained.stderr, addedIds(codex)], [0, '{"queued":0}\n', '', [first, next]])
+    assert.deepEqual([drained.status, drained.stdout, drained.stderr, addedIds(codex)], [0, '{"queued":0,"stopped":[]}\n', '', [first, next]])
     assert.deepEqual(jobRecord(codex.state, next).settings, expected(next))
   })
 }
@@ -1224,17 +1313,53 @@ for (const [mode, expected] of [
     codex.release('thread/read')
     const drained = await draining
     if (expected === null) {
-      assert.deepEqual([drained.status, drained.stdout, drained.stderr, ending(codex.state, next), addedIds(codex)], [0, '{"queued":1}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
+      assert.deepEqual([drained.status, drained.stdout, drained.stderr, ending(codex.state, next), addedIds(codex)], [0, '{"queued":1,"stopped":[]}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
       return
     }
-    assert.deepEqual([drained.status, drained.stdout, drained.stderr, addedIds(codex)], [0, '{"queued":0}\n', '', [first, next]])
+    assert.deepEqual([drained.status, drained.stdout, drained.stderr, addedIds(codex)], [0, '{"queued":0,"stopped":[]}\n', '', [first, next]])
     assert.deepEqual(jobRecord(codex.state, next).settings, expected(next))
   })
 }
 
 
+test('drain reports unknown delivery when remembering the target fails after the queue call', async t => {
+  const { codex, worktree, brief, first, queue, drain } = await firstJob(t)
+  const next = queue(first)
+  codex.write(launched(worktree, [turnOf(first, 'completed')]))
+  const targets = join(codex.state, 'claude-errands', 'targets')
+  rmSync(targets, { recursive: true })
+  writeFileSync(targets, '')
+  const reason = `EEXIST: file already exists, mkdir '${targets}'`
+  const drained = drain()
+  assert.deepEqual(ending(codex.state, next), { delivery: 'unknown', kind: undefined, error: undefined })
+  assert.deepEqual([drained.status, JSON.parse(drained.stdout), drained.stderr], [0,
+    { queued: 0, stopped: [{ id: next, target: THREAD, after: first, briefPath: brief, kind: 'unknown', reason }] } satisfies DrainReport,
+    `claude-errands: job ${next}: ${reason}\n`])
+  assert.equal(drain().stdout, '{"queued":0,"stopped":[]}\n')
+  assert.deepEqual(addedIds(codex), [first, next])
+})
+
+test('drain still lists the job when the delivery record cannot be written', async t => {
+  const { codex, drainEnv, worktree, brief, first, queue } = await firstJob(t)
+  const next = queue(first)
+  codex.write({ ...launched(worktree, [turnOf(first, 'completed')]), hold: ['thread/queue/add'] })
+  const held = codex.held()
+  const draining = codex.startCliWith(drainEnv, 'drain')
+  await held
+  const lock = join(codex.state, 'claude-errands', 'locks', `job-${createHash('sha256').update(next).digest('hex')}`)
+  writeFileSync(join(lock, 'invalid-owner'), '')
+  codex.release('thread/queue/add')
+  const drained = await draining
+  const reason = `job ${next} found invalid record lock invalid-owner`
+  const line = `claude-errands: job ${next}: ${reason}\n`
+  assert.deepEqual([drained.status, JSON.parse(drained.stdout), drained.stderr], [0,
+    { queued: 0, stopped: [{ id: next, target: THREAD, after: first, briefPath: brief, kind: 'unknown', reason }] },
+    line + line])
+  assert.equal(jobRecord(codex.state, next).delivery, 'sending')
+})
+
 test('drain settles a queued job whose worktree it cannot claim, with the error, which wait prints', async t => {
-  const { codex, env, worktree, first, queue, drain } = await firstJob(t)
+  const { codex, env, worktree, brief, first, queue, drain } = await firstJob(t)
   codex.write(launched(worktree, [turnOf(first, 'completed')]))
   assert.equal(codex.cliWith(env, 'wait', first).status, 0)
   const next = queue(first)
@@ -1242,13 +1367,15 @@ test('drain settles a queued job whose worktree it cannot claim, with the error,
   writeFileSync(lock, '')
   const error = `could not claim worktree ${worktree}: lock ${lock} does not name a job: ""`
   const drained = drain()
-  assert.deepEqual([drained.status, drained.stdout, drained.stderr], [0, '{"queued":0}\n', `claude-errands: job ${next}: ${error}\n`])
+  assert.deepEqual([drained.status, drained.stdout, drained.stderr], [0,
+    `${JSON.stringify({ queued: 0, stopped: [{ id: next, target: THREAD, after: first, briefPath: brief, kind: 'refused', reason: error }] })}\n`,
+    `claude-errands: job ${next}: ${error}\n`])
   assert.deepEqual([ending(codex.state, next), addedIds(codex)], [{ delivery: 'refused', kind: 'abandoned', error }, [first]])
   // Its queue entry stays until the next drain finds the job no longer waits.
   const entry = join(codex.state, 'claude-errands', 'queue', next)
   assert.equal(existsSync(entry), true)
   const again = drain()
-  assert.deepEqual([again.status, again.stdout, again.stderr, existsSync(entry)], [0, '{"queued":0}\n', '', false])
+  assert.deepEqual([again.status, again.stdout, again.stderr, existsSync(entry)], [0, '{"queued":0,"stopped":[]}\n', '', false])
   const waited = codex.cliWith(env, 'wait', next)
   assert.deepEqual([waited.status, waited.stdout, waited.stderr], [0, `Job: ${next}\nOutcome: abandoned\nError: ${error}\nSettings unchanged. The send has not reached the settings check.\nFinal answer: none (the turn had no final answer)\n`, ''])
 })
@@ -1264,7 +1391,28 @@ test('drain leaves a queued job whose Claude process id now names a process that
   writeFileSync(path, JSON.stringify({ ...record, queuedAt: new Date(Date.now() - process.uptime() * 1000 - 3000).toISOString() }))
   const drained = drain()
   assert.deepEqual([drained.status, drained.stdout, drained.stderr, ending(codex.state, next), addedIds(codex)],
-    [0, '{"queued":0}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
+    [0, '{"queued":0,"stopped":[]}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
+})
+
+test('drain runs ps only for jobs the Claude process that started it queued, and fails once when ps cannot run', async t => {
+  const { codex, env, drainEnv, worktree, first, queue } = await firstJob(t)
+  codex.write(launched(worktree, [turnOf(first, 'completed')]))
+  assert.equal(codex.cliWith(env, 'wait', first).status, 0)
+  const next = queue(first)
+  const later = queue(next)
+  // Node's permission model allowing only the file system, so ps cannot run.
+  const noProcesses = { ...drainEnv, NODE_OPTIONS: '--permission --allow-fs-read=* --allow-fs-write=*' }
+  const failed = codex.cliWith(noProcesses, 'drain')
+  assert.deepEqual([failed.status, failed.stdout, failed.stderr],
+    [1, '', 'claude-errands: Access to this API has been restricted. Use --allow-child-process to manage permissions.\n'])
+  for (const id of [next, later]) {
+    const path = join(codex.state, 'claude-errands', 'jobs', `${id}.json`)
+    const record = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    writeFileSync(path, JSON.stringify({ ...record, claudePid: OTHER_CLAUDE }))
+  }
+  const drained = codex.cliWith(noProcesses, 'drain')
+  assert.deepEqual([drained.status, drained.stdout, drained.stderr, ending(codex.state, next), addedIds(codex)],
+    [0, '{"queued":0,"stopped":[]}\n', '', { delivery: 'queued', kind: undefined, error: undefined }, [first]])
 })
 
 test('a wait started while drain hands a job over prints the outcome abandon stores meanwhile', async t => {
@@ -1289,5 +1437,6 @@ test('a wait started while drain hands a job over prints the outcome abandon sto
   codex.release('thread/settings/update')
   const [waited, drained, abandoned] = await Promise.all([waiting, draining, abandoning])
   assert.deepEqual([waited.status, waited.stdout, waited.stderr], [0, `Job: ${next}\nOutcome: abandoned\nSettings widened and restored.\nFinal answer: none (the turn had no final answer)\n`, ''])
-  assert.deepEqual([drained.status, abandoned.status, addedIds(codex)], [0, 0, [first]])
+  // Claude abandoned the job itself, so the drain whose hand-over it stopped does not list it.
+  assert.deepEqual([drained.status, drained.stdout, abandoned.status, addedIds(codex)], [0, '{"queued":0,"stopped":[]}\n', 0, [first]])
 })

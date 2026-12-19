@@ -1,5 +1,6 @@
 // ABOUTME: The $.state contract of the claude-errands mod: what it last learned about live Codex, pi and
-// ABOUTME: omp sessions working in or below this Claude session's directory, and what Claude was told of them.
+// ABOUTME: omp sessions working in or below this Claude session's directory, what Claude was told of them, and the queued jobs
+// ABOUTME: cli.ts drain stopped that Claude has not been told of; and the input of Code Mode's REPL tool, which the mod hooks.
 
 export type Agent = 'codex' | 'pi' | 'omp'
 
@@ -39,6 +40,26 @@ export type AgentsNearby =
   | { kind: 'failed'; reason: string }
   | { kind: 'checked'; codex: CheckResult<'codex'>; piOmp: CheckResult<'pi' | 'omp'> }
 
+// One queued job cli.ts drain took out of the queue without handing it to its target, as drain prints it. target is the queued
+// record's target: a Codex thread id, pi:<session id> or omp:<session id>. after is the job it was queued behind, and briefPath the
+// brief as Claude wrote it. kind: cancelled when the job before it ended other than completed and clean, refused when a check or
+// the send refused it, unknown when the send failed and the target may or may not hold it. reason is the error drain gave.
+export type StoppedJob = {
+  id: string
+  target: string
+  after: string
+  briefPath: string
+  kind: 'cancelled' | 'refused' | 'unknown'
+  reason: string
+}
+
+// What cli.ts drain prints: how many of this Claude's jobs are still queued, and the jobs this run stopped.
+export type DrainReport = { queued: number; stopped: StoppedJob[] }
+
+// A queued job drain stopped as the footer mod holds it until Claude is told: the job as drain reports it, with the agent its
+// target id names.
+export type StoppedJobToTell = StoppedJob & { agent: Agent }
+
 // The footer's agents line as plain data, drawn by the footer's own Text or, while a session works, by
 // hooks/sessions.tsx, which animates the spinner and the elapsed time between the footer's redraws.
 export type LineSegment =
@@ -51,11 +72,19 @@ export type LineSegment =
 export type SessionsLineProps = { segments: LineSegment[]; now: number }
 
 declare module 'claude-code' {
+  // Code Mode's own tool, which the mod hooks by name. The engine lists it only for a session that has Code Mode, and claude plugin
+  // validate checks the mod against a list without it, so it is declared here too, as the engine declares it.
+  interface BuiltinToolInputs {
+    REPL: { code: string; description?: string; timeout?: number }
+  }
+
   interface PluginState {
-    // agentsNearby is kept under a shape tag, so a value an earlier version of the mod stored, in another shape, reads as unpolled.
+    // agentsNearby and stoppedJobs are kept under shape tags, so a value an earlier version of the mod stored, in another shape,
+    // reads as unpolled and as no jobs.
     // agentsTold: the target ids of the sessions last named to Claude in this conversation, sorted and comma-joined; null for none.
     // reminded: per target id, the newest job from this Claude session (JobsFromClaude's last) when Claude was last reminded to
     // send that session its next part; a session never reminded has no key.
-    'claude-errands': { agentsNearby: Shaped<AgentsNearby>; agentsTold: string | null; reminded: Record<string, string | null> }
+    // stoppedJobs: the queued jobs drain stopped that Claude has not been told of, oldest first, one per job id.
+    'claude-errands': { agentsNearby: Shaped<AgentsNearby>; agentsTold: string | null; reminded: Record<string, string | null>; stoppedJobs: Shaped<StoppedJobToTell[]> }
   }
 }

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { recordLoaded } from '../src/loaded.ts'
+import { checkout, recordLoaded } from '../src/loaded.ts'
 
 const now = new Date('2026-12-18T10:00:00.000Z')
 const pid = process.ppid
@@ -66,6 +66,11 @@ for (const nested of [false, true]) {
   })
 }
 
+test('a folder on another filesystem than its parents, in no checkout, has no commit or changed paths', () => {
+  // /dev is a mount point on macOS and Linux, where git stops looking for a repository.
+  assert.deepEqual(checkout('/dev'), { commit: null, changed: null })
+})
+
 test('a checkout without a commit reports the folder and git error', t => {
   const { folder } = plugin(t)
   git(folder, 'init', '-q')
@@ -83,6 +88,38 @@ test('untracked files count one by one, whatever the checkout shows by default',
   writeFileSync(join(folder, 'src', 'added', 'two.ts'), '')
   recordLoaded(folder, pid, now)
   assert.deepEqual(read().changed, ['src/added/one.ts', 'src/added/two.ts'])
+})
+
+test('of two runs for one process, the record of the one that started later stays, whichever finishes last', t => {
+  const { folder, dir, read } = plugin(t)
+  const earlier = new Date(now.getTime() - 1000)
+  recordLoaded(folder, pid, now)
+  writeFileSync(join(folder, '.claude-plugin', 'plugin.json'), '{"version":"1.2.2"}')
+  recordLoaded(folder, pid, earlier)
+  assert.deepEqual([read().version, read().recordedAt], ['1.2.3', now.toISOString()])
+  writeFileSync(join(folder, '.claude-plugin', 'plugin.json'), '{"version":""}')
+  assert.throws(() => recordLoaded(folder, pid, earlier), { message: `Invalid version "" in ${join(folder, '.claude-plugin', 'plugin.json')}` })
+  assert.deepEqual([readdirSync(dir), read().version, read().recordedAt], [[`${pid}.json`], '1.2.3', now.toISOString()])
+})
+
+test('a checkout records its own commit when GIT_DIR names another repository', t => {
+  const { root, folder, read } = plugin(t)
+  const commitIn = (repository: string): string => {
+    git(repository, 'init', '-q')
+    git(repository, 'add', '.')
+    git(repository, '-c', 'user.name=alice', '-c', 'user.email=alice@example.com', 'commit', '-qm', 'initial')
+    return git(repository, 'rev-parse', 'HEAD')
+  }
+  const other = join(root, 'other')
+  mkdirSync(other)
+  writeFileSync(join(other, 'file'), 'other')
+  const [commit, otherCommit] = [commitIn(folder), commitIn(other)]
+  assert.notEqual(commit, otherCommit)
+  process.env.GIT_DIR = join(other, '.git')
+  t.after(() => delete process.env.GIT_DIR)
+  recordLoaded(folder, pid, now)
+  delete process.env.GIT_DIR
+  assert.deepEqual([read().commit, read().changed], [commit, []])
 })
 
 test('a run that fails leaves no record, so an earlier load does not pass for this one', t => {

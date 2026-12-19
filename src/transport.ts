@@ -9,7 +9,8 @@ export type SettingsChange =
 export type SendAccess = {
   // How the job's settings follow Claude's permission mode, or why the job runs under the thread's own settings.
   decide: DecideAccess | Extract<AccessDecision, { kind: 'unchanged' }>
-  messageForSandbox: (sandbox: SandboxPolicy) => string
+  // The job's message for the sandbox the thread reported, undefined when its settings could not be read.
+  messageForSandbox: (sandbox: SandboxPolicy | undefined) => string
   beforeWiden: (prior: JobSettings, applied: JobSettings) => void
 }
 

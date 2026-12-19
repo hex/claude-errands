@@ -8,7 +8,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlin
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { beforeEach, test } from 'node:test'
-import { blockedGitDir, canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
+import type { SandboxPolicy } from '../src/access.ts'
+import { canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, gitAccess, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
 
 const temp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-job-')))
 beforeEach(() => { process.env.XDG_STATE_HOME = temp() })
@@ -37,16 +38,19 @@ test('the agent can write the common git directory only inside a writable root a
   const alias = join(other, 'alias')
   symlinkSync(parent, alias)
   const sandbox = { type: 'workspaceWrite' as const, writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
-  assert.equal(blockedGitDir(repo, sandbox, git), git)
-  assert.equal(blockedGitDir(parent, sandbox, git), undefined)
-  assert.equal(blockedGitDir(other, sandbox, git), git)
-  assert.equal(blockedGitDir(other, { type: 'dangerFullAccess' }, git), undefined)
-  assert.equal(blockedGitDir(parent, { type: 'readOnly', networkAccess: false }, git), git)
-  assert.equal(blockedGitDir(other, { ...sandbox, writableRoots: [parent] }, git), undefined)
-  assert.equal(blockedGitDir(other, { ...sandbox, writableRoots: [repo] }, git), git)
-  assert.equal(blockedGitDir(alias, sandbox, git), undefined)
-  assert.equal(blockedGitDir(repo, sandbox, join(alias, 'repo', '.git')), git)
-  assert.equal(blockedGitDir(repo, undefined, git), undefined)
+  const blocked = { kind: 'blocked', git }
+  const writable = { kind: 'writable', git }
+  assert.deepEqual(gitAccess(repo, sandbox, git), blocked)
+  assert.deepEqual(gitAccess(parent, sandbox, git), writable)
+  assert.deepEqual(gitAccess(other, sandbox, git), blocked)
+  assert.deepEqual(gitAccess(other, { type: 'dangerFullAccess' }, git), writable)
+  assert.deepEqual(gitAccess(parent, { type: 'readOnly', networkAccess: false }, git), blocked)
+  assert.deepEqual(gitAccess(other, { ...sandbox, writableRoots: [parent] }, git), writable)
+  assert.deepEqual(gitAccess(other, { ...sandbox, writableRoots: [repo] }, git), blocked)
+  assert.deepEqual(gitAccess(alias, sandbox, git), writable)
+  assert.deepEqual(gitAccess(repo, sandbox, join(alias, 'repo', '.git')), blocked)
+  assert.deepEqual(gitAccess(repo, undefined, git), { kind: 'unknown', git })
+  assert.deepEqual(gitAccess(parent, { type: 'externalSandbox', networkAccess: 'enabled' }, git), { kind: 'unknown', git })
 })
 
 test('a saved job loads back equal', () => { saveJob(job()); assert.deepEqual(loadJob('relay-1'), job()) })
@@ -233,35 +237,50 @@ test('a thread may work inside an existing worktree or in a folder that holds it
   const dir = repoOn('main')
   mkdirSync(join(dir, 'pkg'))
   const workspace = resolveWorkspace(brief(dir, 'main'))
-  assert.deepEqual([threadRefusal(workspace, 't', join(dir, 'pkg')), threadRefusal(workspace, 't', dirname(dir))], [null, null])
+  assert.deepEqual([threadRefusal(workspace, 't', join(dir, 'pkg'), undefined), threadRefusal(workspace, 't', dirname(dir), undefined)], [null, null])
   const elsewhere = temp()
-  assert.equal(threadRefusal(workspace, 't', elsewhere), `thread t works in ${elsewhere}, which neither holds nor is inside the brief's worktree ${dir}; pick a thread with: targets`)
+  assert.equal(threadRefusal(workspace, 't', elsewhere, undefined), `thread t works in ${elsewhere}, which neither holds nor is inside the brief's worktree ${dir}; pick a thread with: targets`)
 })
-test('a thread takes a create job only in a folder that holds the repository, the worktree and the common git directory', () => {
+test('a thread takes a create job only where it can write the worktree and the common git directory', () => {
   const folder = temp()
   const repo = join(folder, 'repo')
   mkdirSync(repo)
   execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
   execFileSync('git', ['-C', repo, '-c', 'user.name=alice', '-c', 'user.email=alice@example.com', 'commit', '-q', '--allow-empty', '-m', 'initial'])
   const workspace = resolveWorkspace(create(repo, join(folder, 'worktrees', 'job1')))
-  assert.equal(threadRefusal(workspace, 't', folder), null)
+  assert.equal(threadRefusal(workspace, 't', folder, undefined), null)
   const outside = resolveWorkspace(create(repo, join(temp(), 'job1')))
-  assert.equal(threadRefusal(outside, 't', folder), `thread t works in ${folder}, which does not hold the worktree ${outside.worktree}; Codex can write only inside the folder it works in; pick a thread with: targets`)
+  const outsideRefusal = `thread t works in ${folder}, which does not hold the worktree ${outside.worktree}; Codex can write only inside the folder it works in; pick a thread with: targets`
+  assert.equal(threadRefusal(outside, 't', folder, undefined), outsideRefusal)
+  const roots = (writableRoots: string[]): SandboxPolicy => ({ type: 'workspaceWrite', writableRoots, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false })
+  // The folder must hold the repository and the worktree, whatever the sandbox can write, so a job reaches its own project.
+  assert.equal(threadRefusal(outside, 't', folder, roots([dirname(outside.worktree)])), outsideRefusal)
+  const unrelated = temp()
+  assert.equal(threadRefusal(workspace, 't', unrelated, { type: 'dangerFullAccess' }), `thread t works in ${unrelated}, which does not hold the repository ${repo}; Codex can write only inside the folder it works in; pick a thread with: targets`)
   writeFileSync(join(repo, '.gitignore'), '/worktrees/\n')
   const inRepo = resolveWorkspace(create(repo, join(repo, 'worktrees', 'job1')))
-  assert.equal(threadRefusal(inRepo, 't', repo), `the common git directory ${repo}/.git is at or inside the .git directory of the folder thread t works in, ${repo}, which Codex keeps read-only; pick a thread working in a folder above it with: targets`)
+  const readOnlyGit = `the common git directory ${repo}/.git is at or inside the .git directory of the folder thread t works in, ${repo}, which Codex keeps read-only unless the thread lists it as a writable root; start that Codex session with --add-dir ${repo}/.git, or pick another thread with: targets`
+  assert.equal(threadRefusal(inRepo, 't', repo, undefined), readOnlyGit)
+  assert.equal(threadRefusal(inRepo, 't', repo, { type: 'readOnly', networkAccess: false }), readOnlyGit)
+  // Codex keeps each writable root's own .git read-only too.
+  assert.equal(threadRefusal(inRepo, 't', repo, roots([repo])), readOnlyGit)
+  assert.equal(threadRefusal(inRepo, 't', repo, roots([join(repo, '.git')])), null)
+  assert.equal(threadRefusal(inRepo, 't', repo, { type: 'dangerFullAccess' }), null)
   const superproject = repoOn('main')
   execFileSync('git', ['-C', superproject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', repoOn('main'), 'sub'])
   writeFileSync(join(superproject, '.gitignore'), '/worktrees/\n')
   const inSubmodule = resolveWorkspace(create(join(superproject, 'sub'), join(superproject, 'worktrees', 'job1'), 'job', 'HEAD'))
-  assert.equal(threadRefusal(inSubmodule, 't', superproject), `the common git directory ${superproject}/.git/modules/sub is at or inside the .git directory of the folder thread t works in, ${superproject}, which Codex keeps read-only; pick a thread working in a folder above it with: targets`)
+  assert.equal(threadRefusal(inSubmodule, 't', superproject, undefined), `the common git directory ${superproject}/.git/modules/sub is at or inside the .git directory of the folder thread t works in, ${superproject}, which Codex keeps read-only unless the thread lists it as a writable root; start that Codex session with --add-dir ${superproject}/.git/modules/sub, or pick another thread with: targets`)
 })
 test('a repository whose common git directory lies outside the thread folder is refused', () => {
   const main = repoOn('main')
   const folder = temp()
   execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'linked', join(folder, 'linked')])
   const workspace = resolveWorkspace(create(join(folder, 'linked'), join(folder, 'job1')))
-  assert.equal(threadRefusal(workspace, 't', folder), `thread t works in ${folder}, which does not hold the common git directory ${main}/.git; Codex can write only inside the folder it works in; pick a thread with: targets`)
+  assert.equal(threadRefusal(workspace, 't', folder, undefined), `thread t works in ${folder}, which does not hold the common git directory ${main}/.git; Codex can write only inside the folder it works in and the thread's writable roots; pick a thread with: targets`)
+  const sandbox: SandboxPolicy = { type: 'workspaceWrite', writableRoots: [join(main, '.git')], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  assert.equal(threadRefusal(workspace, 't', folder, sandbox), null)
+  assert.equal(threadRefusal(workspace, 't', folder, { type: 'dangerFullAccess' }), null)
 })
 test('a create job is recorded with its repository and a clean baseline at the base commit', () => {
   const repo = repoOn('main')

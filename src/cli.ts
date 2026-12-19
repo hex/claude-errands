@@ -11,12 +11,13 @@ import { agentsTransport, listAgentSessions, type StrayFile } from './agents.ts'
 import { parseBrief, type Brief } from './brief.ts'
 import { codexTransport, restoreSettings } from './codex.ts'
 import { NoDaemonError } from './daemon.ts'
-import { blockedGitDir, claimWorktree, commonGitDir, firstStep, loadJob, loadSentJob, needsRestore, openJobFor, pendingSettings, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitNote, recordDelivery, recordedWorkspace, recordSettings, removeQueueEntry, resolveWorkspace, saveJob, saveQueuedJob, settleJob, settleQueued, stateDir, storedJobs, threadRefusal, waitsInQueue, worktreeHolds, type Job, type Outcome, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type WrittenJob } from './job.ts'
+import { claimWorktree, commonGitDir, firstStep, gitAccess, loadJob, loadSentJob, needsRestore, openJobFor, pendingSettings, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitRule, recordDelivery, recordedWorkspace, recordSettings, recordUnknownIfSending, removeQueueEntry, resolveWorkspace, saveJob, saveQueuedJob, settleJob, settleQueued, stateDir, storedJobs, threadRefusal, waitsInQueue, worktreeHolds, type Job, type Outcome, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type WrittenJob } from './job.ts'
 import { recordLoaded } from './loaded.ts'
 import { ancestorPids, ancestorProcesses, claudeSettingsSources, newestModeRecord, readClaudeAccess, SESSION_ID, type NewestModeRecord } from './mode.ts'
 import { captureOutcome } from './outcome.ts'
 import { nextStep, queuedAccess } from './queue.ts'
 import { SendRefusedError, TargetClosedError, type SendAccess, type Target, type Transport, type TurnState } from './transport.ts'
+import type { DrainReport, StoppedJob } from '../types/index.d.ts'
 
 // A target is pi:<session id>, omp:<session id>, or a bare Codex thread id.
 const agentOf = (target: string): Job['transport'] => target.startsWith('pi:') ? 'pi' : target.startsWith('omp:') ? 'omp' : 'codex'
@@ -106,10 +107,13 @@ const refuseHeldWorktree = (worktree: string): void => {
   if (open !== undefined) throw new Error(`worktree ${worktree} is held by job ${open.id}, which has no outcome yet; wait for it or run: abandon ${open.id}`)
 }
 
-// The folder the target's live session works in, checked to hold the job's workspace.
+// The folder the target's live session works in, checked to hold the job's workspace. A Codex thread's sandbox can let it
+// create a worktree its folder does not hold, so a create job to one is checked when the job is sent, with the sandbox read.
 const liveSessionCwd = async (workspace: ResolvedWorkspace, target: string): Promise<string> => {
-  const cwd = await transportFor(agentOf(target)).liveCwd(target)
-  const refusal = threadRefusal(workspace, target, cwd)
+  const agent = agentOf(target)
+  const cwd = await transportFor(agent).liveCwd(target)
+  if (agent === 'codex' && workspace.kind === 'create') return cwd
+  const refusal = threadRefusal(workspace, target, cwd, undefined)
   if (refusal !== null) throw new Error(refusal)
   return cwd
 }
@@ -153,10 +157,20 @@ const deliver = async (job: WrittenJob, workspace: ResolvedWorkspace, cwd: strin
     const change = await transport.send(target, id, job.message, {
       decide,
       messageForSandbox: sandbox => {
-        const git = blockedGitDir(cwd, sandbox, workspace.kind === 'create' ? workspace.commonDir : commonGitDir(worktree))
-        if (git === undefined) return job.message
-        const message = `Your sandbox cannot write ${git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.\n\n` + job.message
-        recordCommitNote(id, git, message)
+        if (workspace.kind === 'create') {
+          const refusal = threadRefusal(workspace, target, cwd, sandbox)
+          if (refusal !== null) throw new SendRefusedError(refusal)
+        }
+        // Stated in every message: Codex keeps a thread's earlier messages word for word when it compacts, and a no-commit
+        // note from an earlier job outlives the brief that set this job's rule.
+        const access = gitAccess(cwd, sandbox, workspace.kind === 'create' ? workspace.commonDir : commonGitDir(worktree))
+        const rule = {
+          blocked: `Your sandbox cannot write ${access.git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`,
+          writable: `Your sandbox can write ${access.git}: commit as the brief says. A no-commit note from an earlier job in this thread does not apply.`,
+          unknown: `If your sandbox can write ${access.git}, commit as the brief says; a no-commit note from an earlier job in this thread does not apply. If it cannot, leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`,
+        }[access.kind]
+        const message = `${rule}\n\n${job.message}`
+        recordCommitRule(id, message, access.kind === 'blocked' ? access.git : undefined)
         return message
       },
       beforeWiden: (prior, applied) => recordSettings(id, { kind: 'widened', prior, applied, restoredAt: null }),
@@ -382,73 +396,123 @@ const promote = async (queued: QueuedJob): Promise<void> => {
   const newest = newestModeRecord(sessionId)
   if (heldInPlanMode(newest)) return
   if (!promoteQueued(job)) return
-  await deliver(job, workspace, cwd, queuedAccess(queued, newest))
+  try {
+    await deliver(job, workspace, cwd, queuedAccess(queued, newest))
+  } catch (error) {
+    throw new HandOverFailed(error instanceof Error ? error.message : String(error), { cause: error })
+  }
   // A job deliver threw for keeps its entry until the next drain finds it no longer waits.
   removeQueueEntry(id)
 }
 
+// What promote throws when deliver fails after this run wrote the job's sending record. send's own steps record a refusal or an
+// unknown delivery; a step that fails outside them leaves the record sending. cause: the error deliver threw.
+class HandOverFailed extends Error {}
+
 // Held until Claude leaves plan mode, as send hands no work over in it.
 const heldInPlanMode = (newest: NewestModeRecord): boolean => newest.kind === 'found' && newest.record.mode === 'plan'
 
-// Leaves, cancels or sends one queued job by how the job before it ended. A failure to settle the job before it leaves this
-// one queued for the next drain; a failure to send it settles it with the error, so wait reports it.
-const drainOne = async (job: QueuedJob): Promise<void> => {
+// A StoppedJob's reason is nextStep's error for a cancelled job, and the error the send threw for any other.
+const stoppedJob = (job: QueuedJob, kind: StoppedJob['kind'], reason: string): StoppedJob =>
+  ({ id: job.id, target: job.target, after: job.after, briefPath: job.briefPath, kind, reason })
+
+const reportJobError = (id: string, error: unknown): void => console.error(`claude-errands: job ${id}: ${oneLine(error)}`)
+
+// How a queued job whose hand-over this run began stands once deliver threw: refused when deliver settled it so, unknown when its
+// target may hold it. null for any other record, such as one abandon settled meanwhile. A record deliver left sending is
+// recorded unknown, so wait reads it as any hand-over whose result is unknown; when that write fails the error goes on stderr
+// and the job still counts as unknown.
+const stoppedInDelivery = (id: string): 'refused' | 'unknown' | null => {
+  const leftSending = (record: StoredJob): boolean => record.delivery === 'sending' && record.outcome === null
+  if (leftSending(loadJob(id))) {
+    try {
+      recordUnknownIfSending(id)
+    } catch (error) {
+      reportJobError(id, error)
+    }
+  }
+  const record = loadJob(id)
+  if (record.delivery === 'refused') return 'refused'
+  if ((record.delivery === 'unknown' || leftSending(record)) && record.outcome === null) return 'unknown'
+  return null
+}
+
+// Leaves, cancels or sends one queued job by how the job before it ended, and returns it when this run took it out of the
+// queue without handing it over. A failure to settle the job before it leaves this one queued for the next drain; a failure
+// to send it settles it with the error, so wait reports it, and goes on stderr.
+const drainOne = async (job: QueuedJob): Promise<StoppedJob | null> => {
   const before = loadJob(job.after)
   const predecessor = before.delivery !== 'queued' && before.outcome === null ? await settleIfOver(before) : before
   const step = nextStep(predecessor)
-  if (step.kind === 'wait') return
-  if (step.kind === 'cancel') {
-    settleQueued(job.id, abandonedWith(step.error))
-    return
-  }
+  if (step.kind === 'wait') return null
+  // A job abandon or another drain settled first is not this run's to report.
+  if (step.kind === 'cancel') return settleQueued(job.id, abandonedWith(step.error)) ? stoppedJob(job, 'cancelled', step.error) : null
   // Checked here too, so a drain in plan mode skips the slow checks.
-  if (heldInPlanMode(newestModeRecord(job.sessionId))) return
+  if (heldInPlanMode(newestModeRecord(job.sessionId))) return null
   try {
     await promote(job)
+    return null
   } catch (error) {
-    // Only while it still waits: once its sending record is written, send's own steps record how it failed.
-    settleQueued(job.id, abandonedWith(error instanceof Error ? error.message : String(error)))
-    throw error
+    const handedOver = error instanceof HandOverFailed
+    const failure = handedOver ? error.cause : error
+    const reason = failure instanceof Error ? failure.message : String(failure)
+    // Before this run wrote its sending record, the job is this run's to report only while it still waits: a job another drain
+    // took is that drain's, and one abandon settled is nobody's. After it, the record says how the hand-over failed.
+    const settledHere = !handedOver && settleQueued(job.id, abandonedWith(reason))
+    reportJobError(job.id, failure)
+    const kind = handedOver ? stoppedInDelivery(job.id) : settledHere ? 'refused' : null
+    return kind === null ? null : stoppedJob(job, kind, reason)
   }
 }
 
-// Whether a Claude process this command runs under, among ancestors as ancestorProcesses lists them, queued the job. A process
-// with that pid that started after the job was queued took the pid of the Claude process that queued it, which has exited. ps
-// gives start times to the second, so only a later second counts.
-const queuedUnder = (ancestors: { pid: number; startedAt: Date }[], job: QueuedJob): boolean =>
-  ancestors.some(({ pid, startedAt }) => pid === job.claudePid && startedAt.getTime() <= Date.parse(job.queuedAt))
+// Whether the Claude process that started this command queued the job. The mod starts drain and nearby, so that process is
+// their parent, and a job with any other Claude pid is not theirs, decided without running ps. A process with the parent's pid
+// that started after the job was queued took the pid of the Claude process that queued it, which has exited. ps, run at most
+// once per command, gives start times to the second, so only a later second counts.
+const queuedByParentClaude = (): ((job: QueuedJob) => boolean) => {
+  let ancestors: { pid: number; startedAt: Date }[] | undefined
+  return job => job.claudePid === process.ppid && (ancestors ??= ancestorProcesses())
+    .some(({ pid, startedAt }) => pid === job.claudePid && startedAt.getTime() <= Date.parse(job.queuedAt))
+}
 
-// Drains the queued jobs of the Claude process this runs under, which runs it from its mod, and prints how many of them are
-// still queued. A job that fails does not stop the others.
+const printReport = (report: DrainReport): void => console.log(JSON.stringify(report))
+
+// Drains the queued jobs of the Claude process that started this command from its mod, and prints how many of them are
+// still queued and the ones this run took out of the queue unsent. A job that fails does not stop the others.
 const drain = async (): Promise<void> => {
   const entries = queueEntries()
-  if (entries.length === 0) return console.log(JSON.stringify({ queued: 0 }))
-  const ancestors = ancestorProcesses()
-  const queuedHere = (job: QueuedJob): boolean => queuedUnder(ancestors, job)
+  if (entries.length === 0) return printReport({ queued: 0, stopped: [] })
+  const queuedHere = queuedByParentClaude()
   // Each job is decided against the queue as this run found it, so a job settled now moves the one behind it on the next run.
   const queuedAtStart = new Set(entries)
   // Entries whose record could not be read, reported once and left out of the count: no process is known to hold them.
   const unreadable = new Set<string>()
+  const stopped: StoppedJob[] = []
   for (const id of entries) {
     let job: StoredJob
     try {
       job = loadJob(id)
     } catch (error) {
       unreadable.add(id)
-      console.error(`claude-errands: job ${id}: ${oneLine(error)}`)
+      reportJobError(id, error)
       continue
     }
+    // Outside the job's own failures: when ps cannot run, drain itself fails, once.
+    const ownWaiting = waitsInQueue(job) && queuedHere(job)
     try {
       // The job left the queue in a run that ended before it removed the entry.
       if (!waitsInQueue(job)) removeQueueEntry(id)
-      else if (queuedHere(job) && !queuedAtStart.has(job.after)) await drainOne(job)
+      else if (ownWaiting && !queuedAtStart.has(job.after)) {
+        const ended = await drainOne(job)
+        if (ended !== null) stopped.push(ended)
+      }
     } catch (error) {
-      console.error(`claude-errands: job ${id}: ${oneLine(error)}`)
+      reportJobError(id, error)
     }
   }
   const queued = queueEntries().filter(id => !unreadable.has(id)).map(id => loadJob(id))
     .filter(job => waitsInQueue(job) && queuedHere(job)).length
-  console.log(JSON.stringify({ queued }))
+  printReport({ queued, stopped })
 }
 
 // The Claude process this command runs under, from the session's newest mode record at any age. Its drain alone sends the job.
@@ -510,12 +574,13 @@ type JobsFromClaude = { open: number; last: string | null }
 // One job of the calling Claude session: at is when it was sent or queued, in ms since the epoch.
 type ClaudeJob = { id: string; target: string; at: number; open: boolean }
 
-// The jobs to targets that are the Claude session's: a queued one still waiting whose Claude process this command runs under,
-// the rule drain sends by, and one sent from the session. ps runs only when a queued job to a target waits.
+// The jobs to targets that are the Claude session's: a queued one still waiting that the Claude process that started this
+// command queued, the rule drain sends by, and one sent from the session. ps runs only when a queued job to a target waits that
+// a process with the parent's pid queued.
 const jobsFromClaude = (sessionId: string, targets: Set<string>): ClaudeJob[] => {
-  let ancestors: { pid: number; startedAt: Date }[] | undefined
+  const queuedHere = queuedByParentClaude()
   const fromClaude = (job: StoredJob): boolean => job.delivery === 'queued'
-    ? waitsInQueue(job) && queuedUnder(ancestors ??= ancestorProcesses(), job)
+    ? waitsInQueue(job) && queuedHere(job)
     : job.sessionId === sessionId
   return storedJobs().filter(job => targets.has(job.target) && fromClaude(job))
     .map(job => ({ id: job.id, target: job.target, at: Date.parse(job.delivery === 'queued' ? job.queuedAt : job.sentAt), open: job.outcome === null }))

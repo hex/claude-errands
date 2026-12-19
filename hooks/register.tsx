@@ -1,16 +1,19 @@
 // ABOUTME: Polls `cli.ts nearby` for live Codex, pi and omp sessions working in or below this session's directory,
 // ABOUTME: shows them at the right of the prompt footer, notifies when one waits for approval, asks Claude to plan the split, and
-// ABOUTME: after Claude edits a project file reminds it to send an idle session with no job from it the next part.
+// ABOUTME: after Claude edits a project file reminds it to send an idle session with no job from it the next part. It runs
+// ABOUTME: `cli.ts drain`, and tells Claude and the footer of each queued job drain took out of the queue without sending it.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
+import type { EngineInterface, ProcessRunResult, Register, ToolCallResult } from 'claude-code'
 
-import type { Agent, AgentSession, AgentsNearby, Check, CheckResult, LineSegment, NearbySession } from '../types'
+import type { Agent, AgentSession, AgentsNearby, Check, CheckResult, DrainReport, LineSegment, NearbySession, StoppedJob, StoppedJobToTell } from '../types'
 import { AGENTS, drawLine } from './line'
 
 // The shape names what changed last: idle sessions carry this Claude session's jobs to them.
 const nearby = atom({ plugin: 'claude-errands', key: 'agentsNearby' } as const, { kind: 'unpolled' }, { shape: 'jobs-from-claude' })
 const told = atom({ plugin: 'claude-errands', key: 'agentsTold' } as const, null)
 const reminded = atom({ plugin: 'claude-errands', key: 'reminded' } as const, {})
+// The shape names what changed last: each job carries the agent its target id names.
+const stopped = atom({ plugin: 'claude-errands', key: 'stoppedJobs' } as const, [], { shape: 'with-agent' })
 
 // The footer's order of agents, and the send target each lists its sessions under: pi and omp ids carry a prefix.
 const AGENT_ORDER: readonly Agent[] = ['codex', 'pi', 'omp']
@@ -44,7 +47,8 @@ const DRAIN_TIMEOUT_MS = 120_000
 const INVISIBLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
 const LABEL_MAX = 40
 const REASON_MAX = 200
-// A failed check's text, `<check> check failed: ` and its reason, is at most one row of an 80-column terminal.
+// A warning's text, a failed check's `<check> check failed: ` or the count of queued jobs drain stopped, then a reason, is at most one row
+// of an 80-column terminal.
 const FOOTER_FAILURE_MAX = 80
 
 export const register: Register = on => {
@@ -55,20 +59,25 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The agents line, each failed check and the button at the right end of the prompt footer, before the footer the engine and other
-  // mods drew: a mod that anchors keys at that footer's right end keeps them at the row's right end.
+  // The agents line, each failed check, the queued jobs drain stopped that Claude has not been told of, and the button at the right
+  // end of the prompt footer, before the footer the engine and other mods drew: a mod that anchors keys at that footer's right end
+  // keeps them at the row's right end.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     const state = await read($, nearby)
     const sessions = openSessions(state)
     const failures = failedChecks(state)
-    if (sessions.length === 0 && failures.length === 0) return next(e)
+    const stoppedRow = stoppedWarning(await read($, stopped))
+    if (sessions.length === 0 && failures.length === 0 && stoppedRow === null) return next(e)
 
     const footer = await next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const warnings = failures.map(({ check, reason }) => {
-      const lead = `${FAILURE_NAMES[check].lead} check failed: `
-      return <Text key={`failed-${check}`} color="warning">{`${lead}${displayable(reason, FOOTER_FAILURE_MAX - lead.length)}`}</Text>
-    })
+    const warnings = [
+      ...failures.map(({ check, reason }) => {
+        const lead = `${FAILURE_NAMES[check].lead} check failed: `
+        return <Text key={`failed-${check}`} color="warning">{`${lead}${displayable(reason, FOOTER_FAILURE_MAX - lead.length)}`}</Text>
+      }),
+      ...(stoppedRow === null ? [] : [<Text key="stopped-jobs" color="warning">{stoppedRow}</Text>]),
+    ]
     if (sessions.length === 0) {
       return (
         <Box flexDirection="row" justifyContent="flex-end" gap={2}>
@@ -102,15 +111,37 @@ export const register: Register = on => {
   on('skill.prompt', { skill: 'claude-errands:work-with-codex' }, async ($, e) => ({ text: commandPrompt(await read($, nearby), e.text.trim()) }))
 
   // Claude learns of agent sessions beside a prompt, and only when they change: a system-prompt section
-  // would change the cached prefix of the whole conversation each time a session opened or closed.
+  // would change the cached prefix of the whole conversation each time a session opened or closed. The queued jobs drain stopped
+  // that Claude has not been told of go beside the note, as drain runs while Claude is idle and the next event is often a prompt. A
+  // slash command leaves the note and the jobs for a later prompt, and the jobs for a tool call too: it may run without reaching Claude.
+  // The jobs are claimed before the prompt goes in, so a tool call of a running turn that ends meanwhile does not tell them too.
   on('prompt.submit', async ($, e, next) => {
-    const change = await changeForClaude($)
-    if (change === null) return next(e)
-    const result = await next({ ...e, context: [...(e.context ?? []), change.note] })
-    // A prompt that did not enter told Claude nothing, so the note goes with the next one.
-    if (result.drop === undefined) await update($, told, () => change.told)
+    const change = e.command === undefined ? await changeForClaude($) : null
+    const untold = e.command === undefined ? await claimStopped($) : []
+    const lines = [...(change === null ? [] : [change.note]), ...untold.map(stoppedLine)]
+    if (lines.length === 0) return next(e)
+    const result = await next({ ...e, context: [...(e.context ?? []), ...lines] }).catch(async (error: unknown) => {
+      await returnStopped($, untold)
+      throw error
+    })
+    // A prompt that did not enter told Claude nothing, so the note and the jobs go with the next one.
+    if (result.drop === undefined) {
+      if (change !== null) await update($, told, () => change.told)
+    } else await returnStopped($, untold)
     return result
   })
+
+  // Claude learns of each queued job drain stopped from a line after the result of its next tool call. A matcher-less hook never
+  // hears Code Mode's own REPL call, only every other tool and each call a script makes, so both hooks carry the lines. Under Code
+  // Mode Claude calls every other tool from a script, and Claude Code drops the hook messages of one script's calls past its cap, so
+  // once the REPL hook has heard Claude's call the lines go after a REPL call's result alone. It hears the call before the script runs.
+  let isCodeMode = false
+  on('tool.call', { tool: 'REPL' }, async ($, e, next) => {
+    const isClaudes = e.agentId === undefined && next.origin.plugin === 'engine'
+    if (isClaudes) isCodeMode = true
+    return tellStopped($, await next(e), isClaudes)
+  })
+  on('tool.call', async ($, e, next) => tellStopped($, await next(e), e.agentId === undefined && next.origin.plugin === 'engine' && !isCodeMode))
 
   // After Claude's own edit of a project file, a line after the edit's result asks it to send each idle session with no job from
   // it the next part. The edit runs whatever comes of this. An edit by a subagent, which cannot send, another plugin's own call of
@@ -152,13 +183,15 @@ async function recordLoaded($: EngineInterface) {
       },
       (error: unknown) => withoutPrefix(message(error)),
     )
-  if (failed !== null) $.ui.log(`claude-errands: could not record the loaded copy: ${failed}`)
+  if (failed !== null) $.ui.log(`could not record the loaded copy: ${failed}`)
 }
 
-async function watch($: EngineInterface) {
+// reported is the failure the drain before this one logged, null when it worked: a drain that keeps failing the same way is logged
+// once, not at every check.
+async function watch($: EngineInterface, reported: string | null = null) {
   const found = await poll($)
-  const queued = await drain($)
-  $.clock.after(nextCheckMs(found, queued), () => void watch($))
+  const drained = await drain($, reported)
+  $.clock.after(nextCheckMs(found, drained.queued), () => void watch($, drained.failed))
 }
 
 function nextCheckMs(found: AgentsNearby, queued: number): number {
@@ -196,7 +229,7 @@ async function record($: EngineInterface, found: Found, now: number): Promise<Ag
     waiting = newlyWaiting(previous, next)
     return next
   }).catch((error: unknown) => {
-    $.ui.log(`claude-errands: could not record the agent check: ${withoutPrefix(message(error))}`)
+    $.ui.log(`could not record the agent check: ${withoutPrefix(message(error))}`)
     return null
   })
   if (recorded === null) return null
@@ -221,7 +254,7 @@ async function notifyWaiting($: EngineInterface, agent: Agent, waiting: Labelled
   const title = `${AGENTS[agent].name} needs approval`
   const body = waiting.map(({ session, label }) => `${label} (${displayable(session.relativeCwd, LABEL_MAX)})`).join(', ')
   const sent = await $.ui.notify(body, { title }).catch((error: unknown) => {
-    $.ui.log(`claude-errands: could not notify that ${title}: ${withoutPrefix(message(error))}`)
+    $.ui.log(`could not notify that ${title}: ${withoutPrefix(message(error))}`)
     return null
   })
   // With notifications off, no terminal to show them, or a notification that failed, the person still learns it in the app.
@@ -229,18 +262,31 @@ async function notifyWaiting($: EngineInterface, agent: Agent, waiting: Labelled
 }
 
 // Runs cli.ts drain, which sends each of this Claude's queued jobs once the job before it ends completed and clean, and returns
-// how many it still holds. A failed drain is logged and counts none, so the checks keep their pace.
-async function drain($: EngineInterface): Promise<number> {
+// how many it still holds. The jobs it took out of the queue without sending join the ones Claude has not been told of, in one
+// update; a job already there stays once. A failed drain counts none, so the checks keep their pace, and is logged unless its
+// reason is reported, the one the drain before it logged. Returns the queued count and the reason this drain failed, if it did.
+async function drain($: EngineInterface, reported: string | null): Promise<{ queued: number; failed: string | null }> {
   const drained = await $.process
     .run(['node', `${$.plugin.root}/src/cli.ts`, 'drain'], { cwd: $.plugin.root, timeoutMs: DRAIN_TIMEOUT_MS })
     .then(parseDrain, (error: unknown) => ({ failed: withoutPrefix(message(error)) }))
-  if (typeof drained === 'number') return drained
-  $.ui.log(`claude-errands: drain failed: ${drained.failed}`)
-  return 0
+  if ('failed' in drained) {
+    if (drained.failed !== reported) $.ui.log(`drain failed: ${drained.failed}`)
+    return { queued: 0, failed: drained.failed }
+  }
+  if (drained.stopped.length > 0) {
+    await update($, stopped, previous => drained.stopped.reduce((untold, job) => (untold.some(known => known.id === job.id) ? untold : [...untold, job]), previous)).catch(
+      (error: unknown) => $.ui.log(`could not record the queued jobs drain stopped: ${withoutPrefix(message(error))}`),
+    )
+  }
+  return { queued: drained.queued, failed: null }
 }
 
-// cli.ts drain's `{"queued": <count>}`, or why it printed something else.
-function parseDrain(ran: ProcessRunResult): number | { failed: string } {
+// cli.ts drain's report as the mod keeps it: each stopped job with the agent its target id names.
+type Drained = Omit<DrainReport, 'stopped'> & { stopped: StoppedJobToTell[] }
+
+// cli.ts drain's `{"queued": <count>, "stopped": [<job>, ...]}`, or why it printed something else. A report holding one job that is
+// not as drain prints it fails whole, so none of its jobs is kept.
+function parseDrain(ran: ProcessRunResult): Drained | { failed: string } {
   if (ran.exitCode !== 0) {
     const firstLine = ran.stderr.split('\n')[0]?.trim()
     return { failed: firstLine ? withoutPrefix(firstLine) : `cli.ts drain exited ${ran.exitCode} with nothing on stderr` }
@@ -251,13 +297,107 @@ function parseDrain(ran: ProcessRunResult): number | { failed: string } {
   } catch {
     return { failed: `cli.ts drain printed something other than JSON: ${JSON.stringify(ran.stdout.slice(0, 80))}` }
   }
-  const queued = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) && Object.keys(parsed).length === 1 && 'queued' in parsed
-    ? parsed.queued
-    : undefined
-  if (typeof queued !== 'number' || !Number.isSafeInteger(queued) || queued < 0) {
-    return { failed: `cli.ts drain printed ${JSON.stringify(ran.stdout.trim().slice(0, 80))}, not {"queued": <count>}` }
+  const notReport = { failed: `cli.ts drain printed ${JSON.stringify(ran.stdout.trim().slice(0, 80))}, not {"queued": <count>, "stopped": [<job>, ...]}` }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || Object.keys(parsed).length !== 2) return notReport
+  const queued = 'queued' in parsed ? parsed.queued : undefined
+  const listed = 'stopped' in parsed ? parsed.stopped : undefined
+  if (typeof queued !== 'number' || !Number.isSafeInteger(queued) || queued < 0 || !Array.isArray(listed)) return notReport
+  const jobs: StoppedJobToTell[] = []
+  for (const [index, item] of listed.entries()) {
+    const job = parseStoppedJob(item)
+    if (typeof job === 'string') return { failed: `cli.ts drain stopped job ${index}: ${job}` }
+    jobs.push(job)
   }
-  return queued
+  return { queued, stopped: jobs }
+}
+
+const STOPPED_KEYS = ['id', 'target', 'after', 'briefPath', 'kind', 'reason']
+// A job id as cli.ts checks it: errand- or relay- and a lowercase UUID.
+const JOB_ID = /^(?:errand|relay)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+
+// One job of drain's report: exactly its six keys, each a string, of one of the three kinds, with a job id, to a target id of an
+// agent's form, with the agent that form names.
+function parseStoppedJob(item: unknown): StoppedJobToTell | string {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return `${JSON.stringify(item)} is not an object`
+  const keys = Object.keys(item)
+  if (keys.length !== STOPPED_KEYS.length || !STOPPED_KEYS.every(key => keys.includes(key))) return `keys ${JSON.stringify(keys)} are not id, target, after, briefPath, kind and reason`
+  const id = 'id' in item ? item.id : undefined
+  const target = 'target' in item ? item.target : undefined
+  const after = 'after' in item ? item.after : undefined
+  const briefPath = 'briefPath' in item ? item.briefPath : undefined
+  const kind = 'kind' in item ? item.kind : undefined
+  const reason = 'reason' in item ? item.reason : undefined
+  // The id and target reach Claude's line unquoted.
+  if (typeof id !== 'string' || !JOB_ID.test(id)) return `id ${JSON.stringify(id)} is no job id`
+  // The target names the agent the line gives.
+  const agent = typeof target === 'string' ? agentOf(target) : undefined
+  if (typeof target !== 'string' || agent === undefined) return `target ${JSON.stringify(target)} is no agent's target id`
+  if (typeof after !== 'string') return `after ${JSON.stringify(after)} is not a string`
+  if (typeof briefPath !== 'string') return `briefPath ${JSON.stringify(briefPath)} is not a string`
+  if (kind !== 'cancelled' && kind !== 'refused' && kind !== 'unknown') return `kind ${JSON.stringify(kind)} is not cancelled, refused or unknown`
+  if (typeof reason !== 'string') return `reason ${JSON.stringify(reason)} is not a string`
+  const job: StoppedJob = { id, target, after, briefPath, kind, reason }
+  return { ...job, agent }
+}
+
+// A tool call's result with a line after it for each queued job drain stopped, when the call is Claude's own: in the main
+// conversation and raised by the engine. A subagent's call, another plugin's own call, whose added lines Claude never reads, and a
+// refused one leave the jobs for the next call; a call that failed still reaches Claude, so it carries them. The jobs are claimed in
+// one update that empties the list, so two calls that end together tell each job once.
+async function tellStopped<R extends ToolCallResult>($: EngineInterface, ran: R, isClaudes: boolean): Promise<R> {
+  if (!isClaudes || ran.deny !== undefined) return ran
+  const claimed = await claimStopped($)
+  if (claimed.length === 0) return ran
+  return { ...ran, context: [...(ran.context ?? []), ...claimed.map(stoppedLine)] }
+}
+
+// Takes every queued job drain stopped that Claude has not been told of, in one update that empties the list, so of two hooks that
+// claim at once only one gets them. A failed update is logged and takes none.
+async function claimStopped($: EngineInterface): Promise<StoppedJobToTell[]> {
+  if ((await read($, stopped)).length === 0) return []
+  // Taken from the value this write replaces, as update hands it to the change on every try.
+  let claimed: StoppedJobToTell[] = []
+  return update($, stopped, previous => {
+    claimed = previous
+    return []
+  }).then(
+    () => claimed,
+    (error: unknown) => {
+      $.ui.log(`could not take the queued jobs drain stopped to tell Claude: ${withoutPrefix(message(error))}`)
+      return []
+    },
+  )
+}
+
+// Puts back the jobs a prompt claimed and did not tell, ahead of any a drain stopped meanwhile.
+async function returnStopped($: EngineInterface, jobs: readonly StoppedJobToTell[]): Promise<void> {
+  if (jobs.length === 0) return
+  await update($, stopped, previous => [...jobs, ...previous.filter(job => !jobs.some(back => back.id === job.id))])
+}
+
+// What Claude reads of a queued job drain stopped. The reason is another agent's text, so it is cut to one line and quoted; the
+// brief path is quoted, as a file name may hold any character.
+function stoppedLine(job: StoppedJobToTell): string {
+  const lead = `Queued job ${job.id} to ${AGENTS[job.agent].name} session ${job.target}`
+  const reason = quoted(displayable(job.reason, REASON_MAX))
+  const sendAgain = `Fix the cause and send its brief ${quoted(job.briefPath)} again with the claude-errands:send skill, or tell the user in one line why not.`
+  switch (job.kind) {
+    case 'cancelled':
+      return `${lead} was cancelled, not sent: ${reason}. Jobs queued behind it are cancelled in turn. ${sendAgain}`
+    case 'refused':
+      return `${lead} could not be sent: ${reason}. ${sendAgain}`
+    case 'unknown':
+      return `${lead} may not have reached it: ${reason}. Check it with wait before you send its brief again.`
+  }
+}
+
+// The footer's warning for the queued jobs drain stopped that Claude has not been told of: how many, and the oldest one's reason;
+// null for none.
+function stoppedWarning(jobs: readonly StoppedJob[]): string | null {
+  const [oldest] = jobs
+  if (oldest === undefined) return null
+  const lead = jobs.length === 1 ? '1 queued job stopped: ' : `${jobs.length} queued jobs stopped: `
+  return `${lead}${displayable(oldest.reason, FOOTER_FAILURE_MAX - lead.length)}`
 }
 
 // A file Claude builds the project in: under the project root, with no folder or file name below it that starts with a dot, as
@@ -283,7 +423,7 @@ async function remind($: EngineInterface): Promise<string[]> {
   if (dueSessions(await read($, nearby), await read($, reminded)).length === 0) return []
   const found = await check($, REMIND_TIMEOUT_MS).catch((error: unknown): Found => ({ kind: 'failed', reason: withoutPrefix(message(error)) }))
   if (found.kind === 'failed') {
-    $.ui.log(`claude-errands: no reminder to send an idle session its next part, as the agent check failed: ${found.reason}`)
+    $.ui.log(`no reminder to send an idle session its next part, as the agent check failed: ${found.reason}`)
     return []
   }
   const recorded = await record($, found, await $.clock.now())
@@ -296,7 +436,7 @@ async function remind($: EngineInterface): Promise<string[]> {
   }).then(
     () => true,
     (error: unknown) => {
-      $.ui.log(`claude-errands: could not record a reminder: ${withoutPrefix(message(error))}`)
+      $.ui.log(`could not record a reminder: ${withoutPrefix(message(error))}`)
       return false
     },
   )
@@ -608,9 +748,14 @@ async function changeForClaude($: EngineInterface): Promise<{ note: string; told
 // state, so each matches one agent's form.
 function covers(check: Failure['check'], id: string): boolean {
   if (check === 'all') return true
-  const agent = AGENT_ORDER.find(candidate => TARGET_ID[candidate].pattern.test(id))
+  const agent = agentOf(id)
   if (agent === undefined) throw new Error(`claude-errands: told id ${JSON.stringify(id)} is no agent's target id`)
   return checkOf(agent) === check
+}
+
+// The agent whose form of target id this id has; undefined for none.
+function agentOf(id: string): Agent | undefined {
+  return AGENT_ORDER.find(agent => TARGET_ID[agent].pattern.test(id))
 }
 
 function promptText(sessions: NearbySession[]): string {

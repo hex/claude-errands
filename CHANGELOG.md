@@ -4,6 +4,22 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.6
+
+### Added
+- When `drain` cancels a queued job or fails to hand it to its session, Claude learns of it. The footer mod adds a line after the result of Claude's next tool call, or beside your next message, naming the job, its session and why it stopped, and the prompt footer shows a warning until then. `drain` lists those jobs under a new `stopped` key. See "Agent sessions in the same folder" and "Queued jobs" in `docs/REFERENCE.md`.
+
+### Fixed
+- The footer mod shows a failed `drain` in the transcript once, not at every check: the next line comes after a drain that works or one that fails for another reason. Its transcript lines no longer name claude-errands twice.
+- A slash command no longer uses up the footer mod's note about open agent sessions. The note goes with your next message, since a command may never reach Claude.
+- `wait` no longer runs to its time limit on a queued job whose hand-over failed while its record still read `sending`. `drain` now records the delivery as unknown and lists the job.
+- Two `loaded` runs for one Claude Code process can overlap, such as one at the session start and one at `/reload-plugins`. The record of the run that started later now stays.
+- claude-errands runs `git` without `GIT_DIR`, `GIT_WORK_TREE` and the other variables `git rev-parse --local-env-vars` lists. With `GIT_DIR` set in Claude Code's environment, `loaded` recorded another repository's commit, and `send` and `wait` would read another repository too.
+- `loaded` no longer fails on a plugin folder outside any checkout whose parent is on another filesystem.
+- `drain` no longer runs `ps` in a Claude Code session with no queued job of its own. Any queued job on the machine made every session's `drain` run `ps`, so a slow `ps` showed `claude-errands: drain failed: spawnSync /bin/ps ETIMEDOUT` in every session's transcript. `drain` and `nearby` now count only the queued jobs of the Claude Code process that started them, so a `drain` run from a shell takes none.
+- Every Codex job's message now opens with its commit rule. Codex keeps a thread's earlier messages word for word when it compacts, so after a compaction an earlier job's "Do not commit" note could stop a later job from committing as its brief said. When the sandbox can write the Git directory, the message says to commit as the brief says and that a no-commit note from an earlier job does not apply. When claude-errands cannot tell, it says to commit only if the sandbox can write the Git directory.
+- `send` gives a job that creates its worktree to a Codex thread working in the repository when the thread can write the repository's git directory, such as a session started there with `--add-dir <repo>/.git`, or one under `dangerFullAccess`. It refused that job before, and told Claude to pick a thread in a folder above, which can write every folder below it. The refusal now names the `--add-dir` to start the session with. The thread's folder must still hold the repository and the worktree path. For a Codex thread the check runs once `send` has read the thread's settings and before it changes them, so a refused job keeps a record with outcome `abandoned`.
+
 ## 2026.12.5
 
 ### Added

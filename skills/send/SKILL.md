@@ -30,7 +30,9 @@ When the plan gives an agent more than one part, send every brief at the split. 
 
 Nothing reaches the session yet. The plugin's footer mod runs `$ERRANDS drain` after each timed check of the open sessions, and `drain` sends a queued job once the job before it ends `completed` with nothing outside its allow-list. Any other outcome stops the list: `drain` settles the queued job `abandoned` with `predecessor <id> ended <outcome>` or `predecessor <id> ended completed with changes outside its allow-list: <paths>`, and the job behind it the same way on the next drain. A queued job sits until this Claude's mod drains it, and only this Claude Code process drains it: if this Claude Code exits first, it never goes out.
 
-Wait on each queued job in the background as on any job. `wait` prints `Job <id> is queued behind job <job id>.` once, then waits for it to go out and end. To drop a queued job, run `$ERRANDS abandon <job id>`; it prints `Job <id> abandoned before it was sent.` and nothing reaches the session.
+When `drain` takes a queued job out of the queue without sending it, the plugin's footer mod shows it in the prompt footer and adds a line after your next tool call's result, or beside the user's next prompt: which job, to which session, why, and what to do next.
+
+Wait on each queued job in the background as on any job, even one the mod reports: the mod can miss a stopped job, and `wait` reports how the job ended. `wait` prints `Job <id> is queued behind job <job id>.` once, then waits for it to go out and end. To drop a queued job, run `$ERRANDS abandon <job id>`; it prints `Job <id> abandoned before it was sent.` and nothing reaches the session.
 
 A queued Codex job runs with the permission mode Claude had when you queued it, only while Claude's newest mode record shows that mode for this Claude Code process. Otherwise the outcome shows `Settings unchanged.` with one of these reasons, and the job ran with the thread's own settings:
 
@@ -66,8 +68,9 @@ Other output:
 - Any other error from `wait`, such as a daemon call that failed: one failed poll ends `wait` with exit 1 and leaves the job as it was. Running `wait <job id>` again is safe.
 - `delivery of job ... is unknown`: do not send again. Run `wait <job id>`; it reports what the daemon shows.
 - `works in ..., which neither holds nor is inside the brief's worktree`: the thread belongs to another project. Run `$ERRANDS targets` and pass the thread whose directory is the brief's worktree, inside it, or a folder that holds it with `--target`.
-- `works in ..., which does not hold the repository`, `the worktree` or `the common git directory`: a brief that creates its worktree needs a thread whose folder holds all three. Pick another thread, or another worktree path inside the thread's folder.
-- `is at or inside the .git directory of the folder thread ... works in`: Codex keeps that directory read-only, a submodule's git directory in `.git/modules/` included. The brief needs a thread started in a folder above that one.
+- `works in ..., which does not hold the repository` or `the worktree`: a brief that creates its worktree needs a thread whose folder holds both. Pick another thread, or another worktree path inside the thread's folder.
+- `works in ..., which does not hold the common git directory`: the repository's git directory lies outside the thread's folder, as a linked worktree's or a submodule's can, and the thread does not list it as a writable root. Pick another thread, or ask the user to start that Codex session with `--add-dir` and the directory the error names.
+- `is at or inside the .git directory of the folder thread ... works in`: Codex keeps that directory read-only, a submodule's git directory in `.git/modules/` included, unless the session runs with `--add-dir <that directory>`. Ask the user to restart that Codex session with the `--add-dir` the error names, or pick another thread. Do not suggest a session in a folder above: it can write every folder below it.
 - `would show as untracked files in the repository`: the new worktree path is inside a work tree that does not ignore it. Ask the user before adding the line the error names to that repository's `.gitignore` or `.git/info/exclude`, or pick a path outside it.
 - `is held by job ...`: one job per worktree. Wait for that job, or `$ERRANDS abandon <job id>` for a dead one. Abandoning does not stop the agent.
 - `Claude is in plan mode, so send hands no work to an agent`: `send` sent nothing. Present the plan; send once the user approves it and plan mode ends.

@@ -1,6 +1,5 @@
 // ABOUTME: Job records and the per-session remembered target, kept as JSON files under the state directory.
 // ABOUTME: Also checks a brief's workspace before sending and a created worktree after the turn, and finds a worktree's open job.
-import { execFileSync, spawnSync } from 'node:child_process'
 import { setTimeout as pause } from 'node:timers/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -9,6 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { JobMode, SandboxPolicy } from './access.ts'
 import type { Workspace } from './brief.ts'
 import { branchesAhead, captureBaseline, type Baseline, type ChangeReport } from './changes.ts'
+import { git, gitResult } from './git.ts'
 import type { SettingsChange } from './transport.ts'
 import type { OutcomeKind } from './outcome.ts'
 
@@ -97,18 +97,27 @@ export const waitsInQueue = (job: StoredJob): job is QueuedJob => job.delivery =
 
 const lockWait = new Int32Array(new SharedArrayBuffer(4))
 
-const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undefined): boolean => {
-  const lock = directoryLock('job', id, id, 5)
+// Runs under a lock it waits for synchronously, and releases it however run ends.
+const holding = <T>(lock: { acquire: () => Iterable<number>; release: () => void }, run: () => T): T => {
   try {
     for (const delay of lock.acquire()) Atomics.wait(lockWait, 0, 0, delay)
-    const changed = change(loadJob(id))
-    if (!changed) return false
-    writeRecord(changed)
-    return true
+    return run()
   } finally {
     lock.release()
   }
 }
+
+const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undefined): boolean =>
+  holding(directoryLock('job', id, id, 5), () => {
+    const changed = change(loadJob(id))
+    if (!changed) return false
+    writeRecord(changed)
+    return true
+  })
+
+// The loaded record of one Claude process is read and then removed or replaced under this lock, so of two runs for that
+// process neither acts on a record the other is replacing.
+export const withLoadedRecordLock = <T>(pid: number, run: () => T): T => holding(directoryLock('loaded', String(pid), String(pid), 5), run)
 
 const notSent = (job: QueuedJob): Error => new Error(`job ${job.id} is queued behind job ${job.after} and has not been sent`)
 
@@ -119,13 +128,19 @@ const updateSentJob = (id: string, change: (current: SentJob) => SentJob | undef
     return change(current)
   })
 
-export const recordCommitNote = (id: string, blockedGitDir: string, message: string): void => {
-  updateSentJob(id, current => ({ ...current, blockedGitDir, message }))
+// The message the agent is sent, which opens with the job's commit rule, and the Git directory its sandbox cannot write, if any.
+export const recordCommitRule = (id: string, message: string, blockedGitDir: string | undefined): void => {
+  updateSentJob(id, current => ({ ...current, message, ...(blockedGitDir === undefined ? {} : { blockedGitDir }) }))
 }
 
 export const recordDelivery = (id: string, delivery: 'sent' | 'unknown'): void => {
   updateSentJob(id, current => ({ ...current, delivery }))
 }
+
+// Marks a job unknown only while it is still sending with no outcome, read and written under its record lock, so an outcome
+// abandon or a waiter stored meanwhile stays as it is. False when the record had moved on.
+export const recordUnknownIfSending = (id: string): boolean =>
+  updateSentJob(id, current => current.delivery === 'sending' && current.outcome === null ? { ...current, delivery: 'unknown' } : undefined)
 
 export const loadJob = (id: string): StoredJob => {
   const path = join(jobsDir(), `${id}.json`)
@@ -178,24 +193,24 @@ const repositoryRoot = (noun: string, path: string): string => {
   if (!existsSync(path)) throw new Error(`${noun} "${path}" does not exist`)
   const root = realpathSync(path)
   // Exits non-zero outside a repository, and prints "false" inside a .git directory.
-  const inside = spawnSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' })
+  const inside = gitResult(root, ['rev-parse', '--is-inside-work-tree'])
   if (inside.status !== 0 || inside.stdout.trim() !== 'true') throw new Error(`${noun} "${path}" is not inside a git work tree`)
   // Git reports paths relative to the repository root, and the brief's globs are relative to its worktree; the two must agree.
-  const toplevel = realpathSync(execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim())
+  const toplevel = realpathSync(git(root, 'rev-parse', '--show-toplevel').trim())
   if (toplevel !== root) throw new Error(`${noun} "${path}" is inside the repository at "${toplevel}"; the brief's ${noun} must be the repository root`)
   return root
 }
 
 export const canonicalWorktree = (workspace: { worktree: string; branch: string }): string => {
   const worktree = repositoryRoot('worktree', workspace.worktree)
-  const branch = execFileSync('git', ['-C', worktree, 'branch', '--show-current'], { encoding: 'utf8' }).trim()
+  const branch = git(worktree, 'branch', '--show-current').trim()
   if (branch !== workspace.branch) throw new Error(`worktree "${workspace.worktree}" is on branch "${branch}", the brief says "${workspace.branch}"`)
   return worktree
 }
 
 // Where git keeps a repository's branches and its worktrees' registrations; a linked worktree's lies outside it.
 export const commonGitDir = (dir: string): string =>
-  realpathSync(execFileSync('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' }).trim())
+  realpathSync(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim())
 
 // A brief's workspace with its paths made canonical and checked, ready to be recorded and locked.
 export type ResolvedWorkspace =
@@ -219,27 +234,27 @@ const canonicalPath = (given: string, path = given): string => {
 const refuseUnignored = (given: string, worktree: string): void => {
   let parent = dirname(worktree)
   while (!existsSync(parent)) parent = dirname(parent)
-  const inside = spawnSync('git', ['-C', parent, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' })
+  const inside = gitResult(parent, ['rev-parse', '--is-inside-work-tree'])
   if (inside.status !== 0 || inside.stdout.trim() !== 'true') return
-  const toplevel = realpathSync(execFileSync('git', ['-C', parent, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim())
+  const toplevel = realpathSync(git(parent, 'rev-parse', '--show-toplevel').trim())
   const line = `/${relative(toplevel, worktree)}/`
   // The trailing slash says the path is a directory, which a pattern such as "!dir/*/" treats differently from a file.
-  const ignored = spawnSync('git', ['-C', toplevel, 'check-ignore', '--quiet', '--', line.slice(1)], { encoding: 'utf8' })
+  const ignored = gitResult(toplevel, ['check-ignore', '--quiet', '--', line.slice(1)])
   if (ignored.status === 0) return
   if (ignored.status !== 1) throw new Error(`git check-ignore failed for "${worktree}" in "${toplevel}": ${ignored.stderr.trim()}`)
-  const exclude = execFileSync('git', ['-C', toplevel, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim()
+  const exclude = git(toplevel, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').trim()
   throw new Error(`worktree "${given}" would show as untracked files in the repository "${toplevel}"; add the line "${line}" to ${toplevel}/.gitignore or ${exclude}`)
 }
 
 const resolveCreate = (workspace: Extract<Workspace, { kind: 'create' }>): ResolvedWorkspace => {
   const repo = repositoryRoot('repo', workspace.repo)
   // The commit id is recorded, so a branch named as the base that moves after the send changes nothing.
-  const base = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${workspace.base}^{commit}`], { encoding: 'utf8' })
+  const base = gitResult(repo, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${workspace.base}^{commit}`])
   if (base.status !== 0) throw new Error(`base "${workspace.base}" is not a commit in the repository "${repo}"`)
   // --branch expands @{-N} to an older branch's name, so the output must be the name the brief gave.
-  const format = spawnSync('git', ['-C', repo, 'check-ref-format', '--branch', workspace.branch], { encoding: 'utf8' })
+  const format = gitResult(repo, ['check-ref-format', '--branch', workspace.branch])
   if (format.status !== 0 || format.stdout.trim() !== workspace.branch) throw new Error(`branch "${workspace.branch}" is not a valid branch name`)
-  if (spawnSync('git', ['-C', repo, 'show-ref', '--verify', '--quiet', `refs/heads/${workspace.branch}`]).status === 0) throw new Error(`branch "${workspace.branch}" already exists in the repository "${repo}"`)
+  if (gitResult(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${workspace.branch}`]).status === 0) throw new Error(`branch "${workspace.branch}" already exists in the repository "${repo}"`)
   if (entryExists(workspace.worktree)) throw new Error(`worktree "${workspace.worktree}" already exists; the agent creates it`)
   const worktree = canonicalPath(workspace.worktree)
   refuseUnignored(workspace.worktree, worktree)
@@ -289,7 +304,7 @@ const lockPath = (worktree: string): string => join(locksDir(), `${createHash('s
 
 // A nonempty directory cannot replace another nonempty directory. Each owner has a unique
 // marker so concurrent recovery can only remove the marker of the process that died.
-const directoryLock = (kind: 'thread' | 'job' | 'worktree', key: string, id: string, seconds: number) => {
+const directoryLock = (kind: 'thread' | 'job' | 'worktree' | 'loaded', key: string, id: string, seconds: number) => {
   mkdirSync(locksDir(), { recursive: true })
   const lock = join(locksDir(), `${kind}-${createHash('sha256').update(key).digest('hex')}`)
   const marker = `${process.pid}-${randomUUID()}`
@@ -298,6 +313,7 @@ const directoryLock = (kind: 'thread' | 'job' | 'worktree', key: string, id: str
     thread: { context: `thread ${key} job ${id}`, name: 'settings lock' },
     job: { context: `job ${id}`, name: 'record lock' },
     worktree: { context: `worktree ${key} job ${id}`, name: 'claim lock' },
+    loaded: { context: `process ${key}`, name: 'loaded record lock' },
   }[kind]
   mkdirSync(claim)
   let acquired = false
@@ -367,15 +383,8 @@ const lockHolder = (path: string): string => {
 // Reserves a worktree for a job. Claims of one worktree take turns under its claim lock, so of two sends that find its holder
 // released only one takes it, and none reads a lock file another is writing or removing. Returns the id of the job that holds
 // it, or undefined when the claim succeeded. A holder whose job has an outcome, or no record, has released it.
-export const claimWorktree = (worktree: string, jobId: string): string | undefined => {
-  const lock = directoryLock('worktree', worktree, jobId, 5)
-  try {
-    for (const delay of lock.acquire()) Atomics.wait(lockWait, 0, 0, delay)
-    return claimHeldWorktree(worktree, jobId)
-  } finally {
-    lock.release()
-  }
-}
+export const claimWorktree = (worktree: string, jobId: string): string | undefined =>
+  holding(directoryLock('worktree', worktree, jobId, 5), () => claimHeldWorktree(worktree, jobId))
 
 const claimHeldWorktree = (worktree: string, jobId: string): string | undefined => {
   const path = lockPath(worktree)
@@ -408,20 +417,36 @@ const within = (outer: string, inner: string): boolean => {
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
 }
 
-// Compare canonical paths. Each writable root protects its own .git tree.
-const commitRestriction = (cwd: string, sandbox: SandboxPolicy | undefined, git: string): string | undefined => {
-  if (sandbox?.type === 'readOnly') return git
-  // External sandboxes do not describe their filesystem rules.
-  if (sandbox?.type !== 'workspaceWrite') return undefined
-  const writable = [cwd, ...sandbox.writableRoots].some(root => within(root, git) && !within(join(root, '.git'), git))
-  return writable ? undefined : git
+// Whether a thread's sandbox lets its agent write the repository's common Git directory, git, the directory's real path.
+// unknown when claude-errands cannot tell: an external sandbox, or a thread that reports none.
+export type GitAccess = { kind: 'writable' | 'blocked' | 'unknown'; git: string }
+
+// Codex lets a workspaceWrite sandbox write inside each of its roots, the thread's folder among them, except that root's own
+// .git tree. Compare canonical paths.
+const rootsWrite = (roots: string[], path: string): boolean => roots.some(root => within(root, path) && !within(join(root, '.git'), path))
+
+// A sandbox's extra writable roots that exist, canonical.
+const canonicalRoots = (roots: string[]): string[] => roots.filter(root => existsSync(root)).map(root => realpathSync(root))
+
+const commitAccess = (cwd: string, sandbox: SandboxPolicy | undefined, git: string): GitAccess => {
+  switch (sandbox?.type) {
+    case 'readOnly': return { kind: 'blocked', git }
+    case 'dangerFullAccess': return { kind: 'writable', git }
+    case 'workspaceWrite': {
+      return { kind: rootsWrite([cwd, ...sandbox.writableRoots], git) ? 'writable' : 'blocked', git }
+    }
+    // External sandboxes do not describe their filesystem rules.
+    case 'externalSandbox':
+    case undefined:
+      return { kind: 'unknown', git }
+  }
 }
 
-export const blockedGitDir = (cwd: string, sandbox: SandboxPolicy | undefined, commonDir: string): string | undefined => {
+export const gitAccess = (cwd: string, sandbox: SandboxPolicy | undefined, commonDir: string): GitAccess => {
   const policy = sandbox?.type === 'workspaceWrite'
-    ? { ...sandbox, writableRoots: sandbox.writableRoots.filter(root => existsSync(root)).map(root => realpathSync(root)) }
+    ? { ...sandbox, writableRoots: canonicalRoots(sandbox.writableRoots) }
     : sandbox
-  return commitRestriction(realpathSync(cwd), policy, realpathSync(commonDir))
+  return commitAccess(realpathSync(cwd), policy, realpathSync(commonDir))
 }
 
 // Whether a thread working in cwd is working on this worktree: the same directory, or one inside it.
@@ -429,21 +454,33 @@ export const blockedGitDir = (cwd: string, sandbox: SandboxPolicy | undefined, c
 // A cwd that no longer exists belongs to nothing.
 export const worktreeHolds = (worktree: string, cwd: string): boolean => existsSync(cwd) && within(worktree, realpathSync(cwd))
 
-// Why a thread working in cwd must not take a job for this workspace, or null when it may.
-export const threadRefusal = (workspace: ResolvedWorkspace, target: string, cwd: string): string | null => {
-  const folderHolds = (path: string): boolean => existsSync(cwd) && within(realpathSync(cwd), path)
+// Why a thread working in cwd must not take a job for this workspace, or null when it may. sandbox is the thread's, from the
+// same read as the job's commit paragraph; undefined when it is not known (pi, omp, or a Codex thread whose settings could
+// not be read), and then only the thread's folder counts.
+export const threadRefusal = (workspace: ResolvedWorkspace, target: string, cwd: string, sandbox: SandboxPolicy | undefined): string | null => {
+  const folder = existsSync(cwd) ? realpathSync(cwd) : undefined
+  const folderHolds = (path: string): boolean => folder !== undefined && within(folder, path)
   switch (workspace.kind) {
     case 'existing':
       return worktreeHolds(workspace.worktree, cwd) || folderHolds(workspace.worktree)
         ? null
         : `thread ${target} works in ${cwd}, which neither holds nor is inside the brief's worktree ${workspace.worktree}; pick a thread with: targets`
     case 'create': {
-      // git worktree add writes the branch and the worktree's registration into the common git directory.
-      const needed = [['repository', workspace.repo], ['worktree', workspace.worktree], ['common git directory', workspace.commonDir]] as const
-      const missing = needed.find(([, path]) => !folderHolds(path))
+      // The folder holds the repository and the worktree, so a brief for one project does not reach a session on another.
+      const project = [['repository', workspace.repo], ['worktree', workspace.worktree]] as const
+      const missing = project.find(([, path]) => !folderHolds(path))
       if (missing !== undefined) return `thread ${target} works in ${cwd}, which does not hold the ${missing[0]} ${missing[1]}; Codex can write only inside the folder it works in; pick a thread with: targets`
+      // git worktree add writes the branch and the worktree's registration into the common git directory. A known sandbox
+      // can let the agent write it outside the folder, or in the folder's .git when that is a writable root.
+      const sandboxWrites = (path: string): boolean => sandbox?.type === 'dangerFullAccess'
+        || (sandbox?.type === 'workspaceWrite' && rootsWrite([...(folder === undefined ? [] : [folder]), ...canonicalRoots(sandbox.writableRoots)], path))
+      if (!folderHolds(workspace.commonDir) && !sandboxWrites(workspace.commonDir)) {
+        return `thread ${target} works in ${cwd}, which does not hold the common git directory ${workspace.commonDir}; Codex can write only inside the folder it works in and the thread's writable roots; pick a thread with: targets`
+      }
       // A submodule's lies inside the superproject's, at .git/modules/<name>.
-      if (within(join(realpathSync(cwd), '.git'), workspace.commonDir)) return `the common git directory ${workspace.commonDir} is at or inside the .git directory of the folder thread ${target} works in, ${cwd}, which Codex keeps read-only; pick a thread working in a folder above it with: targets`
+      if (folder !== undefined && within(join(folder, '.git'), workspace.commonDir) && !sandboxWrites(workspace.commonDir)) {
+        return `the common git directory ${workspace.commonDir} is at or inside the .git directory of the folder thread ${target} works in, ${cwd}, which Codex keeps read-only unless the thread lists it as a writable root; start that Codex session with --add-dir ${workspace.commonDir}, or pick another thread with: targets`
+      }
       return null
     }
   }
@@ -470,15 +507,15 @@ export const createdWorktreeProblems = (job: SentJob): string[] => {
     case 'existing': return []
     case 'create': {
       if (!existsSync(job.worktree)) return [`worktree ${job.worktree} does not exist`]
-      const toplevel = spawnSync('git', ['-C', job.worktree, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' })
+      const toplevel = gitResult(job.worktree, ['rev-parse', '--show-toplevel'])
       if (toplevel.status !== 0 || realpathSync(toplevel.stdout.trim()) !== realpathSync(job.worktree)) return [`worktree ${job.worktree} is not the root of a git work tree`]
       const problems: string[] = []
       const commonDir = commonGitDir(job.worktree)
       if (commonDir !== commonGitDir(job.workspace.repo)) problems.push(`worktree ${job.worktree} belongs to the repository whose git directory is ${commonDir}, not to ${job.workspace.repo}`)
-      const branch = execFileSync('git', ['-C', job.worktree, 'branch', '--show-current'], { encoding: 'utf8' }).trim()
+      const branch = git(job.worktree, 'branch', '--show-current').trim()
       if (branch !== job.branch) problems.push(`worktree ${job.worktree} is on branch "${branch}", the job's branch is "${job.branch}"`)
       // Exit 1 is "not an ancestor"; any other failure, such as a base commit this repository lacks, says the same.
-      const ancestor = spawnSync('git', ['-C', job.worktree, 'merge-base', '--is-ancestor', job.baseline.baseCommit, 'HEAD'])
+      const ancestor = gitResult(job.worktree, ['merge-base', '--is-ancestor', job.baseline.baseCommit, 'HEAD'])
       if (ancestor.status !== 0) problems.push(`worktree ${job.worktree} does not descend from the base commit ${job.baseline.baseCommit}`)
       return problems
     }

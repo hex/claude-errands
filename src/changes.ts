@@ -1,8 +1,8 @@
 // ABOUTME: Records what a worktree looked like when a job was sent, and reports what changed since:
 // ABOUTME: commits, files outside the brief's allow-list, files another branch brought in, and files already modified beforehand.
-import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join, matchesGlob } from 'node:path'
+import { git, gitReading, gitResult } from './git.ts'
 
 // branchesAtSend: the local and remote-tracking branches that held commits the base commit lacks at send time, by full
 // name, with the commit each pointed to then. A record written before they were noted has none, and its report takes
@@ -13,9 +13,6 @@ export type Baseline = { baseCommit: string; dirty: Record<string, string>; bran
 export type BroughtIn = { from: string; commit: string; paths: string[] }
 // broughtIn: present only when it has paths.
 export type ChangeReport = { commits: string[]; outsideAllowList: string[]; modifiedBefore: string[]; uncommitted: boolean; broughtIn?: BroughtIn }
-
-export const git = (worktree: string, ...args: string[]): string =>
-  execFileSync('git', ['-C', worktree, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 
 const nulSeparated = (output: string): string[] => output.split('\0').filter(entry => entry !== '')
 
@@ -34,7 +31,7 @@ const contentHashes = (worktree: string, paths: string[]): [string, string][] =>
   const listable = present.filter(path => !path.includes('\n') && !path.startsWith('"'))
   const working = new Map<string, string>()
   if (listable.length > 0) {
-    const hashes = execFileSync('git', ['-C', worktree, 'hash-object', '--stdin-paths'], { input: listable.map(path => `${path}\n`).join(''), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(line => line !== '')
+    const hashes = gitReading(worktree, listable.map(path => `${path}\n`).join(''), 'hash-object', '--stdin-paths').split('\n').filter(line => line !== '')
     if (hashes.length !== listable.length) throw new Error(`git hash-object --stdin-paths in ${worktree} gave ${hashes.length} hashes for ${listable.length} paths`)
     hashes.forEach((hash, index) => working.set(listable[index] ?? '', hash))
   }
@@ -62,7 +59,7 @@ export const captureBaseline = (worktree: string): Baseline => {
 const shortName = (ref: string): string => ref.replace(/^refs\/(heads|remotes)\//, '')
 
 const isAncestor = (worktree: string, ancestor: string, descendant: string): boolean =>
-  spawnSync('git', ['-C', worktree, 'merge-base', '--is-ancestor', ancestor, descendant]).status === 0
+  gitResult(worktree, ['merge-base', '--is-ancestor', ancestor, descendant]).status === 0
 
 // The newest commit the job's branch holds since the baseline that a branch pointed at when the job was sent, and
 // that branch. Where the branches pointed at send time is what counts, not where they point now: a branch the agent
@@ -73,11 +70,11 @@ const upstreamTakenIn = (worktree: string, baseline: Baseline): { from: string; 
   const recorded = Object.entries(baseline.branchesAtSend ?? {})
   // A recorded commit can be gone, after a branch was deleted and pruned; rev-list would refuse the whole list.
   const distinct = [...new Set(recorded.map(([, tip]) => tip))]
-  const kinds = execFileSync('git', ['-C', worktree, 'cat-file', '--batch-check=%(objecttype)'], { input: distinct.join('\n'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n')
+  const kinds = gitReading(worktree, distinct.join('\n'), 'cat-file', '--batch-check=%(objecttype)').split('\n')
   const tips = distinct.filter((_, index) => kinds[index] === 'commit')
   if (tips.length === 0) return undefined
   const sinceBase = git(worktree, 'rev-list', '--topo-order', `${baseline.baseCommit}..HEAD`).split('\n').filter(commit => commit !== '')
-  const notRecorded = new Set(execFileSync('git', ['-C', worktree, 'rev-list', '--stdin'], { input: ['HEAD', `^${baseline.baseCommit}`, ...tips.map(tip => `^${tip}`)].join('\n'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n'))
+  const notRecorded = new Set(gitReading(worktree, ['HEAD', `^${baseline.baseCommit}`, ...tips.map(tip => `^${tip}`)].join('\n'), 'rev-list', '--stdin').split('\n'))
   const commit = sinceBase.find(candidate => !notRecorded.has(candidate))
   const from = recorded.find(([, tip]) => tip === commit)
   if (commit === undefined || from === undefined || !isAncestor(worktree, baseline.baseCommit, commit)) return undefined
