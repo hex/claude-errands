@@ -63,6 +63,8 @@ claude-errands/
   src/queue.ts               what a queued job does next, and the settings it goes out with
   src/outcome.ts             turn state plus git facts to an Outcome
   src/changes.ts             files changed since the job's base commit, checked against the allow-list
+  src/git.ts                 runs every git command, with the programs a repository can name turned off
+  src/git-setup.ts           the git settings and hooks of a job's repository at the send, and what changed since
   test/e2e.ts                end-to-end run against a real daemon
   test/agents.e2e.ts         end-to-end run against the real pi and omp TUIs
   README.md
@@ -368,7 +370,7 @@ The mod adds the jobs of each drain report to the `stoppedJobs` atom in one `upd
 | `completed` | turn completed with or without a final answer and any required worktree checks passed |
 | `blocked` | turn completed, its worktree checks passed, and a message its agent marked as blocked has no answer |
 | `failed` | turn status was not `completed` |
-| `no-worktree` | turn completed, and a `create` job's worktree is missing, belongs to another repository, is on another branch, or does not descend from the base commit |
+| `no-worktree` | turn completed, and a `create` job's worktree is missing, belongs to another repository, is on another branch, or does not descend from the base commit; or the job's worktree leads git to another git directory than at the send |
 
 The outcome is stored in the job record the first time it is captured. A later `wait` on the same job prints the stored outcome and gathers nothing again, so edits made after the capture are never attributed to the job. Edits by anyone else between the turn ending and the capture (at most one polling interval) cannot be told apart from the agent's; the README says so.
 
@@ -388,6 +390,11 @@ Every outcome also prints:
 - under `Modified before this job`, any path outside the allow-list that was already modified or untracked at send time, whose stored state is unchanged and which the job did not commit. If the state differs, or the path was deleted or restored since, it is listed under `Outside allow-list` like any other change. A link that points elsewhere counts as changed, even at a file with the same content, and an edit of its target alone leaves the link unchanged. For a nested repository only the commit that `HEAD` names counts, so uncommitted changes inside it do not show.
 
 Globs are matched with Node's `path.matchesGlob` against paths relative to the worktree root.
+
+**Programs a repository names.** Added 2026-12-30. claude-errands runs git outside the agent's sandbox, in a repository whose git settings the agent can often write. The sandbox locks only the `.git` of the thread's own folder. A repository nested below that folder is open to the agent, and so is the `.git` file of a linked worktree below it, which can lead git to a directory the agent made. Measured on 2026-12-30 (git 2.54.0, codex-cli 0.180.0): a program planted that way ran outside the sandbox from `wait`'s `git status`. Two things follow.
+
+- `git.ts` keeps these programs from running, for each command: the file system monitor, hooks, the signature checker of `log.showSignature`, filter drivers, and the transports that fetch a missing object. A hook can be a file, which `core.hooksPath` stops, or since git 2.54 a setting (`hook.<name>.command`), which only `hook.<name>.enabled` stops. The person's own filter drivers are off too, because a driver can run what the repository's settings name. Measured with git-lfs 3.8.1 (`lfs.extension.<name>.clean`) and with a driver that calls `git <name>`, for which the repository can define an alias. Without its driver, git compares a Git LFS file with its pointer and finds it changed: 200 of 200 files in a fresh worktree. For that reason `changes.ts` compares such a file with its pointer itself. `git status` leaves out uncommitted changes inside submodules, because it would run git with the submodule's settings to find them. This needs no comparison with an earlier state, so it holds for an abandoned job too. Git before 2.31 ignores the settings that turn off filter drivers and hooks, so `git.ts` refuses it, and it runs no command in a repository whose settings git cannot list. `test/planted-programs.test.ts` springs each trap with plain git before it checks claude-errands. A new git command in `src/` needs a look at which programs git runs for it.
+- `git-setup.ts` records at the send where the worktree leads git, and a hash of each repository setting and hook, never a value: a setting can hold a credential. A hook that cannot be read as a file is recorded as such, so an agent cannot stop `wait` with one. A created worktree is compared with the record of its repository, because it can have settings and a relative `core.hooksPath` folder of its own. claude-errands cannot make Claude's own git commands safe, so `wait` names what changed. A worktree that leads git elsewhere gets no change report, since its commits and index would be those of another directory. A process the agent left running can still change the settings after the check.
 
 While waiting, a change to `waitingOnApproval` is printed once as a line so it shows in the background task's output; the wait continues. When the turn is still waiting on 5 polls in a row, about two minutes at the default 30-second interval, `wait` exits 3 with a message naming the job and the thread, because a line in a background task's output reaches nobody until the task ends. The job stays open and `wait` can be run again.
 

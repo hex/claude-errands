@@ -2,10 +2,11 @@
 // ABOUTME: its own worktree reports changes against real git.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { readGitSetup } from '../src/git-setup.ts'
 import type { Job } from '../src/job.ts'
 import { captureOutcome, captureTalkOutcome, classify, withUnanswered } from '../src/outcome.ts'
 
@@ -54,6 +55,27 @@ test('a create job whose turn failed with no error and no worktree ends failed, 
   const job = createJob()
   const { capturedAt: _, ...outcome } = captureOutcome(job, { kind: 'ended', status: 'failed', finalMessage: 'Stopped.', error: null })
   assert.deepEqual(outcome, { kind: 'failed', finalMessage: 'Stopped.', error: `worktree ${job.worktree} does not exist`, changes: null })
+})
+test('settings and hooks that only the worktree of a create job has are named, and those the repository had at the send are not', () => {
+  const job = createJob()
+  if (job.workspace.kind !== 'create') throw new Error('createJob makes a create job')
+  const { repo } = job.workspace
+  git(repo, 'config', 'extensions.worktreeConfig', 'true')
+  git(repo, 'config', 'core.hooksPath', '.hooks')
+  mkdirSync(join(repo, '.hooks'))
+  writeFileSync(join(repo, '.hooks', 'pre-commit'), '#!/bin/sh\n')
+  git(repo, 'add', '-A')
+  git(repo, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'add hooks')
+  const sent: Job = { ...job, baseline: { baseCommit: git(repo, 'rev-parse', 'HEAD').trim(), dirty: {} }, gitSetup: readGitSetup(repo) }
+  git(repo, 'worktree', 'add', '-q', '-b', 'job', job.worktree)
+  assert.equal(captureOutcome(sent, completedTurn).gitSetupChanges, undefined)
+  git(job.worktree, 'config', '--worktree', 'core.editor', 'planted')
+  writeFileSync(join(job.worktree, '.hooks', 'commit-msg'), '#!/bin/sh\n')
+  assert.deepEqual(captureOutcome(sent, completedTurn).gitSetupChanges, ['core.editor', 'core.hooksPath/commit-msg'])
+  // Also when the worktree fails a check: Claude may still run git there.
+  git(job.worktree, 'checkout', '-q', '-b', 'other')
+  const moved = captureOutcome(sent, completedTurn)
+  assert.deepEqual([moved.kind, moved.gitSetupChanges], ['no-worktree', ['core.editor', 'core.hooksPath/commit-msg']])
 })
 test('a create job whose worktree is in place is classified and its changes reported against the base', () => {
   const job = createJob()

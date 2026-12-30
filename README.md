@@ -8,7 +8,7 @@ A Claude Code plugin for splitting a task with a live Codex, pi or omp session. 
 
 ## Quick start
 
-You need macOS, git, Node 25 or newer on the `PATH` Claude Code starts with, and codex-cli 0.180.0.
+You need macOS, git 2.31 or newer, Node 25 or newer on the `PATH` Claude Code starts with, and codex-cli 0.180.0.
 
 1. Install the plugin in Claude Code:
 
@@ -127,6 +127,7 @@ The mod is the hooks module `hooks/register.tsx`, which draws the footer line an
 - With the plugin installed in Codex, Codex runs `node codex/server.ts` from the plugin's folder, outside its sandbox. That program has one tool, which asks the Codex daemon over its local socket which job a turn belongs to and writes the message into the state directory. It changes nothing else.
 - `setup-pi`, which runs only when you run it, adds one symlink each to `~/.pi/agent/extensions/` and `~/.omp/agent/extensions/`. It replaces only its own link and never another file.
 - The plugin writes nothing into your repositories. Claude and the agent each edit their own worktree.
+- Its git commands run with hooks, filter drivers, the file system monitor and signature checks off, because a job's agent may have changed which programs a repository has git run. When the repository's git settings or hooks changed during a job, `wait` names them and tells Claude to run no git command there until you have looked at them.
 - For a Codex job, `send` changes the thread's approval and network settings to match Claude's permission mode, for that job only. Codex can ask for approval less often, and in `auto` and `bypassPermissions` reach the network. The folders Codex may write stay as the session has them. `wait`, `abandon` and `targets` put back what the job changed. Details are in the [reference](docs/REFERENCE.md#job-settings).
 - For a talk, `send` gives the Codex thread a read-only sandbox with the network off and approval policy `never`, and puts the thread's own settings back as soon as the talk's turn has started. That turn keeps the read-only sandbox. If you change the thread's permissions in the moment before the turn starts, the turn runs with yours instead. The sandbox covers shell commands and patches. Tools of other MCP servers you gave Codex run outside it, so the talk also asks Codex to change nothing with any tool. Details are in the [reference](docs/REFERENCE.md#talks).
 - The plugin contacts no network service itself. It talks to the Codex daemon over its local socket, and to pi and omp sessions over their sockets in `live/`. The brief, the file of a talk, Claude's messages and the code Codex reads then go to OpenAI through your Codex account, as with any Codex turn. A message from Codex goes to Anthropic when Claude reads it.

@@ -8,7 +8,8 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { JobMode, JobSettings, SandboxPolicy, ThreadSettings } from './access.ts'
 import type { Workspace } from './brief.ts'
 import { branchesAhead, captureBaseline, type Baseline, type ChangeReport } from './changes.ts'
-import { git, gitResult } from './git.ts'
+import { commonGitDir, git, gitResult } from './git.ts'
+import { readGitSetup, type GitSetup } from './git-setup.ts'
 import type { SettingsChange } from './transport.ts'
 import type { OutcomeKind } from './outcome.ts'
 
@@ -19,7 +20,8 @@ export type SentDelivery = Exclude<Delivery, 'queued'>
 // userIntervened: present when the person typed into a pi or omp session during the job's run.
 // resumedAfterRestart: present when a Codex daemon restart interrupted the job's turn and Codex continued it in another.
 // blockedMessages: present when kind is blocked, the ids of the messages the agent still waits for an answer to.
-export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | null; error: string | null; changes: ChangeReport | null; capturedAt: string; userIntervened?: true; resumedAfterRestart?: true; blockedMessages?: string[] }
+// gitSetupChanges: present when it has names, the git settings and hooks of the job's repository that changed after the send.
+export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | null; error: string | null; changes: ChangeReport | null; capturedAt: string; userIntervened?: true; resumedAfterRestart?: true; blockedMessages?: string[]; gitSetupChanges?: string[] }
 // Records through 2026.12.1 can also hold the agent's answer classification.
 export type StoredOutcome = Omit<Outcome, 'kind'> & { kind: Outcome['kind'] | 'done' | 'question' | 'declined' | 'unclassified' }
 // message: the exact text the agent is sent. A pi or omp session reads it from this record, never from its socket.
@@ -27,6 +29,8 @@ export type Job = {
   id: string; transport: 'codex' | 'pi' | 'omp'; target: string; message: string; briefPath: string; briefCopy: string; blockedGitDir?: string
   workspace: { kind: 'existing' } | { kind: 'create'; repo: string }; worktree: string; branch: string; baseline: Baseline; allowedPaths: string[]
   sessionId: string | null; sentAt: string; delivery: SentDelivery; outcome: Outcome | null
+  // Absent from records written before it was noted.
+  gitSetup?: GitSetup
 }
 
 // Claude's permission mode when send --after queued the job, read as send reads it, or why it was not known.
@@ -64,7 +68,7 @@ export type TalkPurpose =
   | { kind: 'proposal'; repo: string }
   | { kind: 'review'; repo: string; base: string; head: string }
 
-export type TalkOutcome = Omit<Outcome, 'kind' | 'changes' | 'userIntervened'> & {
+export type TalkOutcome = Omit<Outcome, 'kind' | 'changes' | 'userIntervened' | 'gitSetupChanges'> & {
   kind: Exclude<Outcome['kind'], 'no-worktree'>
   changes: null
 }
@@ -305,10 +309,6 @@ export const canonicalWorktree = (workspace: { worktree: string; branch: string 
   return worktree
 }
 
-// Where git keeps a repository's branches and its worktrees' registrations; a linked worktree's lies outside it.
-export const commonGitDir = (dir: string): string =>
-  realpathSync(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim())
-
 // A brief's workspace with its paths made canonical and checked, ready to be recorded and locked.
 export type ResolvedWorkspace =
   | { kind: 'existing'; worktree: string; branch: string }
@@ -503,10 +503,10 @@ const claimHeldWorktree = (worktree: string, jobId: string): string | undefined 
 }
 
 // The part of a job record that comes from its workspace. A worktree the agent creates has nothing modified yet.
-export const recordedWorkspace = (workspace: ResolvedWorkspace): Pick<Job, 'workspace' | 'worktree' | 'branch' | 'baseline'> => {
+export const recordedWorkspace = (workspace: ResolvedWorkspace): Pick<Job, 'workspace' | 'worktree' | 'branch' | 'baseline'> & { gitSetup: GitSetup } => {
   switch (workspace.kind) {
-    case 'existing': return { workspace: { kind: 'existing' }, worktree: workspace.worktree, branch: workspace.branch, baseline: captureBaseline(workspace.worktree) }
-    case 'create': return { workspace: { kind: 'create', repo: workspace.repo }, worktree: workspace.worktree, branch: workspace.branch, baseline: { baseCommit: workspace.baseCommit, dirty: {}, branchesAtSend: branchesAhead(workspace.repo, workspace.baseCommit) } }
+    case 'existing': return { workspace: { kind: 'existing' }, worktree: workspace.worktree, branch: workspace.branch, baseline: captureBaseline(workspace.worktree), gitSetup: readGitSetup(workspace.worktree) }
+    case 'create': return { workspace: { kind: 'create', repo: workspace.repo }, worktree: workspace.worktree, branch: workspace.branch, baseline: { baseCommit: workspace.baseCommit, dirty: {}, branchesAtSend: branchesAhead(workspace.repo, workspace.baseCommit) }, gitSetup: readGitSetup(workspace.repo) }
   }
 }
 

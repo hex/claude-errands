@@ -11,7 +11,8 @@ import { agentsTransport, listAgentSessions, type StrayFile } from './agents.ts'
 import { parseBrief } from './brief.ts'
 import { codexTransport, restoreSettings, steerJob, talkTransport } from './codex.ts'
 import { NoDaemonError } from './daemon.ts'
-import { claimWorktree, commonGitDir, firstStep, gitAccess, isTalk, loadJob, loadRecord, loadSentJob, loadTalk, needsRestore, needsTalkRestore, openJobFor, pendingSettings, pendingTalks, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitRule, recordDelivery, recordedWorkspace, recordSettings, recordUnknownIfSending, removeQueueEntry, requireJobId, resolveWorkspace, saveJob, saveQueuedJob, saveTalk, settleJob, settleQueued, settleTalk, stateDir, storedRecords, threadRefusal, waitsInQueue, worktreeHolds, type Job, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type TalkJob, type TalkOutcome, type WrittenJob } from './job.ts'
+import { commonGitDir } from './git.ts'
+import { claimWorktree, firstStep, gitAccess, isTalk, loadJob, loadRecord, loadSentJob, loadTalk, needsRestore, needsTalkRestore, openJobFor, pendingSettings, pendingTalks, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitRule, recordDelivery, recordedWorkspace, recordSettings, recordUnknownIfSending, removeQueueEntry, requireJobId, resolveWorkspace, saveJob, saveQueuedJob, saveTalk, settleJob, settleQueued, settleTalk, stateDir, storedRecords, threadRefusal, waitsInQueue, worktreeHolds, type Job, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type TalkJob, type TalkOutcome, type WrittenJob } from './job.ts'
 import { recordLoaded } from './loaded.ts'
 import { acknowledgeThrough, keepPollCounts, markAnswered, messageNamed, plainText, quoted, shownMessages, takePollCounts, unacknowledged, unansweredBlocked, type Message, type MessageId } from './messages.ts'
 import { ancestorPids, ancestorProcesses, claudeSettingsSources, newestModeRecord, readClaudeAccess, SESSION_ID, type NewestModeRecord } from './mode.ts'
@@ -302,6 +303,11 @@ const render = (job: StoredJob | TalkJob, outcome: StoredOutcome): string => [
   ...(isTalk(job) ? [purposeLine(job.purpose)] : []),
   `Outcome: ${outcome.kind}`,
   ...(outcome.error === null ? [] : [`Error: ${outcome.error}`]),
+  // Quoted: the job's agent may have chosen a setting's name.
+  ...(isTalk(job) || job.delivery === 'queued' || job.gitSetup === undefined || outcome.gitSetupChanges === undefined ? [] : [
+    `These git settings and hooks of ${job.gitSetup.folder}${job.workspace.kind === 'create' ? ` or its worktree ${job.worktree}` : ''} changed after the job was sent, and can make git run programs. Run no git command there until the user has looked at them:`,
+    ...outcome.gitSetupChanges.map(quoted),
+  ]),
   ...(outcome.blockedMessages === undefined ? [] : [`The agent waits for an answer to ${outcome.blockedMessages.join(', ')}. Answer with: tell ${job.id} <text> --follow-up`]),
   ...(outcome.userIntervened === true ? ['Person typed into the session during the run: yes'] : []),
   ...(outcome.resumedAfterRestart === true ? ['Resumed after a Codex server restart: yes'] : []),

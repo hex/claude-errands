@@ -2,7 +2,7 @@
 // ABOUTME: Only a checkout rooted at that folder contributes a commit and changed paths.
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { gitResult } from './git.ts'
+import { gitResult, STATUS } from './git.ts'
 import { stateDir, withLoadedRecordLock } from './job.ts'
 import { ancestorProcesses } from './mode.ts'
 
@@ -25,7 +25,7 @@ export const checkout = (folder: string): Checkout => {
   }
   if (realpathSync(output(top).slice(0, -1)) !== folder) return { commit: null, changed: null }
   const commit = output(git('rev-parse', '--verify', 'HEAD')).trim()
-  const status = output(git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'))
+  const status = output(git(...STATUS))
   const changed = status.split('\0').filter(entry => entry !== '').map(entry => entry.slice(3))
   return { commit, changed }
 }

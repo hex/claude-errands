@@ -1,9 +1,9 @@
 // ABOUTME: Records what a worktree looked like when a job was sent, and reports what changed since:
 // ABOUTME: commits, files outside the brief's allow-list, files another branch brought in, and files already modified beforehand.
 import { createHash } from 'node:crypto'
-import { lstatSync, readlinkSync } from 'node:fs'
+import { closeSync, lstatSync, openSync, readlinkSync, readSync } from 'node:fs'
 import { dirname, join, matchesGlob } from 'node:path'
-import { git, gitReading, gitResult } from './git.ts'
+import { git, gitReading, gitResult, STATUS } from './git.ts'
 
 // branchesAtSend: the local and remote-tracking branches that held commits the base commit lacks at send time, by full
 // name, with the commit each pointed to then. A record written before they were noted has none, and its report takes
@@ -17,10 +17,54 @@ export type ChangeReport = { commits: string[]; outsideAllowList: string[]; modi
 
 const nulSeparated = (output: string): string[] => output.split('\0').filter(entry => entry !== '')
 
-// Porcelain v1 with -z: each entry is "XY path". With --no-renames a rename is a deletion and an addition,
-// so both of its paths are listed and no entry carries a second path.
-const dirtyPaths = (worktree: string): string[] =>
-  nulSeparated(git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames')).map(entry => entry.slice(3))
+// What the index holds for each path, as "mode object". A path in conflict has an entry for each side.
+const indexEntries = (worktree: string): Map<string, string[]> => {
+  const entries = new Map<string, string[]>()
+  for (const entry of nulSeparated(git(worktree, 'ls-files', '--stage', '-z'))) {
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    entries.set(path, [...entries.get(path) ?? [], entry.slice(0, tab).split(/\s+/, 2).join(' ')])
+  }
+  return entries
+}
+
+const sha256Of = (file: string): string => {
+  const hash = createHash('sha256')
+  const chunk = Buffer.alloc(1024 * 1024)
+  const descriptor = openSync(file, 'r')
+  try {
+    for (let read = readSync(descriptor, chunk); read > 0; read = readSync(descriptor, chunk)) hash.update(chunk.subarray(0, read))
+  } finally { closeSync(descriptor) }
+  return hash.digest('hex')
+}
+
+// The paths that an attribute gives to Git LFS.
+const lfsPaths = (worktree: string, paths: string[]): Set<string> => {
+  // Three fields for each path: the path, the attribute's name and its value.
+  const fields = gitReading(worktree, paths.map(path => `${path}\0`).join(''), 'check-attr', '-z', '--stdin', 'filter').split('\0')
+  return new Set(fields.filter((_, index) => index % 3 === 0 && fields[index + 2] === 'lfs'))
+}
+
+// Whether a file is what an index entry records, when that entry is a Git LFS pointer: a short text in the file's place that
+// names its content (https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md). git.ts runs no filter driver, so git itself
+// compares the file with the pointer and finds it changed.
+const matchesLfsPointer = (file: string, entry: string): boolean => {
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  const [mode, object = ''] = entry.split(' ')
+  if (!stat?.isFile() || mode !== ((stat.mode & 0o100) === 0 ? '100644' : '100755')) return false
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${sha256Of(file)}\nsize ${stat.size}\n`
+  return createHash(object.length === 64 ? 'sha256' : 'sha1').update(`blob ${pointer.length}\0${pointer}`).digest('hex') === object
+}
+
+const dirtyPaths = (worktree: string): string[] => {
+  const entries = nulSeparated(git(worktree, ...STATUS))
+  const paths = entries.map(entry => entry.slice(3))
+  const modified = entries.filter(entry => entry.startsWith(' M ')).map(entry => entry.slice(3))
+  const ofLfs = modified.length === 0 ? new Set<string>() : lfsPaths(worktree, modified)
+  if (ofLfs.size === 0) return paths
+  const staged = indexEntries(worktree)
+  return paths.filter(path => !ofLfs.has(path) || !matchesLfsPointer(join(worktree, path), staged.get(path)?.[0] ?? ''))
+}
 
 // Git resolves the nested .git whether it is a directory, file or symlink. Explicit --git-dir
 // prevents Git from finding the parent repository if the nested one is gone.
@@ -77,12 +121,7 @@ const contentHashes = (worktree: string, paths: string[]): [string, string][] =>
     if (hashes.length !== listable.length) throw new Error(`git hash-object --stdin-paths in ${worktree} gave ${hashes.length} hashes for ${listable.length} paths`)
     hashes.forEach((hash, index) => working.set(listable[index] ?? '', hash))
   }
-  const staged = new Map<string, string[]>()
-  for (const entry of nulSeparated(git(worktree, 'ls-files', '--stage', '-z'))) {
-    const tab = entry.indexOf('\t')
-    const path = entry.slice(tab + 1)
-    staged.set(path, [...staged.get(path) ?? [], entry.slice(0, tab).split(/\s+/, 2).join(' ')])
-  }
+  const staged = indexEntries(worktree)
   return paths.map(path => [path, `${working.get(path) ?? 'deleted'} index:${staged.get(path)?.join(',') ?? 'absent'}`])
 }
 

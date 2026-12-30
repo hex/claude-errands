@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { setTimeout as pause } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
@@ -110,7 +110,7 @@ const startDaemon = async (t: TestContext, initial: FakeState) => {
 
 const NOT_LOADED = { type: 'notLoaded' }
 
-type JobRecord = { id: string; message: string; blockedGitDir?: string; settings: RecordedSettings; delivery: string; outcome: { kind: string; error: string | null } | null }
+type JobRecord = { gitSetup?: unknown; id: string; message: string; blockedGitDir?: string; settings: RecordedSettings; delivery: string; outcome: { kind: string; error: string | null } | null }
 
 const records = (state: string): JobRecord[] => readdirSync(join(state, 'claude-errands', 'jobs')).filter(name => name.endsWith('.json'))
   .map(name => JSON.parse(readFileSync(join(state, 'claude-errands', 'jobs', name), 'utf8')) as JobRecord)
@@ -606,6 +606,101 @@ const turnFor = (id: string, status: string) => ({
 const full: JobSettings = { ...prior, sandbox: { type: 'dangerFullAccess' } }
 const commitNote = (git: string) => `The agent could not commit because its sandbox cannot write ${git}. Commit the changes as listed in the final answer.`
 
+test('wait names the git settings and hooks that changed since the job was sent, and leaves out what git push -u writes', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  execFileSync('git', ['-C', worktree, 'config', 'remote.origin.url', '/no/such/origin'])
+  const codex = await startDaemon(t, idle(worktree))
+  assert.equal(codex.send(brief, 'Keep settings.').status, 0)
+  const { id } = onlyRecord(codex.state)
+  for (const [key, value] of [
+    ['branch.main.remote', 'origin'], ['branch.main.merge', 'refs/heads/main'], ['branch.main.rebase', 'true'], ['branch.other.remote', '/planted/repository'],
+    ['branch.main.pushRemote', '/planted/repository'], ['branch.main.mergeOptions', '--strategy=planted'], ['core.editor', 'planted'], ['filter.a=b.clean', 'planted'],
+  ] as const) execFileSync('git', ['-C', worktree, 'config', key, value])
+  writeFileSync(join(worktree, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\n')
+  codex.write({ ...idle(worktree), turns: [turnFor(id, 'completed')] })
+  const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.startsWith([
+    `Job: ${id}`, 'Outcome: completed',
+    `These git settings and hooks of ${worktree} changed after the job was sent, and can make git run programs. Run no git command there until the user has looked at them:`,
+    '> branch.main.mergeoptions', '> branch.main.pushremote', '> branch.other.remote', '> core.editor', '> filter.a=b.clean', '> hooks/pre-commit',
+    'Settings unchanged. Keep settings.', '',
+  ].join('\n')), result.stdout)
+})
+
+test('wait names changed hooks of the folder core.hooksPath names, a hook that became executable, and hooks it cannot read as a file', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const hooks = temp(t)
+  writeFileSync(join(hooks, 'commit-msg'), '#!/bin/sh\n', { mode: 0o644 })
+  execFileSync('git', ['-C', worktree, 'config', 'core.hooksPath', hooks])
+  const codex = await startDaemon(t, idle(worktree))
+  assert.equal(codex.send(brief, 'Keep settings.').status, 0)
+  const { id, gitSetup } = onlyRecord(codex.state)
+  assert.equal(JSON.stringify(gitSetup).includes(hooks), false)
+  chmodSync(join(hooks, 'commit-msg'), 0o755)
+  writeFileSync(join(hooks, 'pre-commit'), '#!/bin/sh\n')
+  // Reading one of these would fail or not end.
+  symlinkSync('/', join(worktree, '.git', 'hooks', 'post-merge'))
+  execFileSync('mkfifo', [join(worktree, '.git', 'hooks', 'pre-push')])
+  writeFileSync(join(worktree, '.git', 'hooks', 'pre-rebase'), '#!/bin/sh\n', { mode: 0o111 })
+  writeFileSync(join(worktree, '.git', 'hooks', 'update'), '')
+  truncateSync(join(worktree, '.git', 'hooks', 'update'), 2 ** 40)
+  codex.write({ ...idle(worktree), turns: [turnFor(id, 'completed')] })
+  const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.startsWith([
+    `Job: ${id}`, 'Outcome: completed',
+    `These git settings and hooks of ${worktree} changed after the job was sent, and can make git run programs. Run no git command there until the user has looked at them:`,
+    '> core.hooksPath/commit-msg', '> core.hooksPath/pre-commit', '> hooks/post-merge', '> hooks/pre-push', '> hooks/pre-rebase', '> hooks/update',
+    'Settings unchanged. Keep settings.', '',
+  ].join('\n')), result.stdout)
+})
+
+test('wait names the repository and the created worktree when settings or hooks of either changed', async t => {
+  const repo = temp(t)
+  const run = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=alice', '-c', 'user.email=alice@example.com', ...args])
+  run(repo, 'init', '-q', '-b', 'main')
+  run(repo, 'config', 'extensions.worktreeConfig', 'true')
+  writeFileSync(join(repo, '.gitignore'), '/worktrees/\n')
+  run(repo, 'add', '-A')
+  run(repo, 'commit', '-q', '-m', 'initial')
+  const worktree = join(repo, 'worktrees', 'job1')
+  const brief = join(temp(t), 'brief.md')
+  writeFileSync(brief, ['# Job: one', '## Worktree', worktree, 'Branch: job1', `Repo: ${repo}`, 'Base: main', '', '## Allowed paths', '- src/**', '', '## Test command', '`true`', '', '## Rules', 'None.', '', '## Work', 'Reply.', ''].join('\n'))
+  const sandbox: SandboxPolicy = { type: 'workspaceWrite', writableRoots: [join(repo, '.git')], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  const codex = await startDaemon(t, holding(idle(repo), { ...prior, sandbox }))
+  const sent = codex.send(brief, 'Keep settings.')
+  assert.equal(sent.status, 0, sent.stderr)
+  const { id } = onlyRecord(codex.state)
+  run(repo, 'worktree', 'add', '-q', '-b', 'job1', worktree)
+  run(worktree, 'config', '--worktree', 'core.editor', 'planted')
+  codex.write({ ...idle(repo), turns: [turnFor(id, 'completed')] })
+  const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.startsWith([
+    `Job: ${id}`, 'Outcome: completed',
+    `These git settings and hooks of ${repo} or its worktree ${worktree} changed after the job was sent, and can make git run programs. Run no git command there until the user has looked at them:`,
+    '> core.editor', '',
+  ].join('\n')), result.stdout)
+})
+
+test('a job whose worktree leads git to another git directory when its turn ends is reported no-worktree, with no change report', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  const codex = await startDaemon(t, idle(worktree))
+  assert.equal(codex.send(brief, 'Keep settings.').status, 0)
+  const { id } = onlyRecord(codex.state)
+  renameSync(join(worktree, '.git'), join(worktree, 'other'))
+  writeFileSync(join(worktree, '.git'), 'gitdir: other\n')
+  codex.write({ ...idle(worktree), turns: [turnFor(id, 'completed')] })
+  const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, [
+    `Job: ${id}`, 'Outcome: no-worktree',
+    `Error: ${worktree} leads git to "${join(worktree, 'other')}", and led to ${join(worktree, '.git')} when the job was sent. Run no git command there until the user has looked at it`,
+    'Settings unchanged. Keep settings.', 'Final answer:', '> Finished.', '',
+  ].join('\n'))
+})
+
 test('a job is told before the brief whether its agent can commit', async t => {
   for (const blocked of [true, false]) {
     const { worktree, brief } = repoWithBrief(t)
@@ -682,7 +777,7 @@ test('a job whose commit paragraph cannot be built is refused before its setting
     const sent = await sending
     const { id, delivery, outcome, settings } = onlyRecord(codex.state)
     assert.equal(sent.status, 1)
-    const refusal = `thread ${THREAD} refused job ${id} because Command failed: git -C ${worktree} rev-parse --path-format=absolute --git-common-dir`
+    const refusal = `thread ${THREAD} refused job ${id} because Command failed: git -C ${worktree} -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false rev-parse --path-format=absolute --git-common-dir`
     assert.ok(sent.stderr.split('\n').includes(refusal), sent.stderr)
     assert.deepEqual([delivery, outcome?.kind, codex.calls().filter(call => call.method === 'thread/queue/add')], ['refused', 'abandoned', []])
     assert.deepEqual([settingsCalls(codex).filter(call => call.method === 'thread/settings/update'), settings.kind], [[], 'unchanged'])
@@ -979,14 +1074,13 @@ for (const updateFails of [false, true]) {
   test(`missing worktree fails capture after a restore attempt with updateFails=${updateFails}`, async t => {
     const { codex, id, worktree } = await widened(t)
     codex.write(holding({ ...idle(worktree), turns: [turnFor(id, 'completed')], updateFails }))
-    const base = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
     rmSync(worktree, { recursive: true })
     const result = codex.cli('wait', id)
     assert.deepEqual(settingsCalls(codex), [read, update(applied), read, update(prior)])
     const pending = 'daemon thread/settings/update failed: {"code":-32600,"message":"update refused"}'
     const failure = updateFails ? `thread thread-a job ${id} still needs its settings restored because ${pending}. ` : ''
     const gitError = `fatal: cannot change to '${worktree}': No such file or directory\n`
-    const capture = `thread thread-a job ${id} could not capture the outcome. Command failed: git -C ${worktree} diff --name-only -z --no-renames ${base} HEAD\n${gitError}`
+    const capture = `thread thread-a job ${id} could not capture the outcome. Command failed: git -C ${worktree} -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false rev-parse --path-format=absolute --git-common-dir\n${gitError}`
     assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `${gitError}claude-errands: ${failure}${capture}\n`])
     const { settings, outcome } = onlyRecord(codex.state)
     assert.equal(outcome, null)

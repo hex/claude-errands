@@ -4,6 +4,20 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.8
+
+### Security
+- A Codex job's agent could get a program run outside its sandbox. `send` and `wait` run git in the job's worktree, outside that sandbox, and git runs programs that a repository's settings and hooks name. Codex locks the `.git` of the folder a session works in, but not one below it, so an agent could change those settings there. It takes an agent that works against you, for example after a prompt injection. Every version from 2026.10.2 to 2026.12.7 has this hole, so update. claude-errands now runs its git commands with hooks, filter drivers, the file system monitor, signature checks and fetches off.
+
+### Added
+- `wait` names the git settings and hooks that changed after `send`, and its report says to run no git command there until you have looked at them. claude-errands can't protect Claude's own git commands or yours, and those still run what the settings name. A job sent before you update gets no such check.
+
+### Changed
+- claude-errands needs git 2.31 or newer, and stops with an error on an older one.
+- A job whose worktree leads git to another git directory than at `send` ends `no-worktree`, without a change report.
+- A file with a filter driver other than Git LFS, such as git-crypt, can show as an uncommitted change although nobody changed it. Git LFS files show only when they changed.
+- The change report leaves out uncommitted changes inside submodules.
+
 ## 2026.12.7
 
 ### Added

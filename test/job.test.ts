@@ -330,7 +330,11 @@ test('a create job is recorded with its repository and a clean baseline at the b
   const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
   const worktree = join(temp(), 'wt')
   writeFileSync(join(repo, 'dirty.txt'), 'not part of a new worktree\n')
-  assert.deepEqual(recordedWorkspace(resolveWorkspace(create(repo, worktree))), { workspace: { kind: 'create', repo }, worktree, branch: 'job', baseline: { baseCommit: head, dirty: {}, branchesAtSend: {} } })
+  const { gitSetup, ...recorded } = recordedWorkspace(resolveWorkspace(create(repo, worktree)))
+  assert.deepEqual(recorded, { workspace: { kind: 'create', repo }, worktree, branch: 'job', baseline: { baseCommit: head, dirty: {}, branchesAtSend: {} } })
+  assert.deepEqual([gitSetup?.folder, gitSetup?.gitDir], [repo, join(repo, '.git')])
+  // The SHA-256 of "core.bare", a line break and "false". Which other settings git init writes depends on the machine.
+  assert.equal(gitSetup?.digests['core.bare'], '1a0fb2ab8c23eb6678c80d7bba4b56b892ca755c9e59697bbfae67a72fa17bbc')
 })
 test('a create job records the branches that are ahead of its base commit, with the commits they point to', () => {
   const repo = repoOn('main')

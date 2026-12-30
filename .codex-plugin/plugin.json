@@ -1,6 +1,6 @@
 {
   "name": "claude-errands",
-  "version": "2026.12.7",
+  "version": "2026.12.8",
   "description": "Talk to Claude while you work on a job it handed you with claude-errands.",
   "author": {
     "name": "hex",

@@ -2,7 +2,7 @@
 // ABOUTME: uncommitted since a job's baseline, split by the brief's allow-list.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -82,6 +82,33 @@ test('files modified before the job are matched by name, whatever characters the
   repo.run('add', 'other.txt')
   const report = reportChanges(repo.dir, baseline, ['src/**'])
   assert.deepEqual([report.outsideAllowList, report.modifiedBefore], [['other.txt', 'plain.txt'], ['"quoted.txt', 'glob[1].txt', 'line\nbreak.txt', 'staged.txt']])
+})
+// The pointer is what git-lfs 3.8.1 writes for a file that holds the one character x.
+test('a Git LFS file counts as changed only when its content or its mode is not what git recorded', () => {
+  const repo = scratch()
+  repo.write('.gitattributes', '*.bin filter=lfs\n')
+  repo.write('asset.bin', 'version https://git-lfs.github.com/spec/v1\noid sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\nsize 1\n')
+  repo.run('-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false', 'add', '-A')
+  repo.run('-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false', 'commit', '-q', '-m', 'add asset')
+  repo.write('asset.bin', 'x')
+  const baseline = captureBaseline(repo.dir)
+  assert.deepEqual(baseline.dirty, {})
+  const unchanged = reportChanges(repo.dir, baseline, ['src/**'])
+  assert.deepEqual([unchanged.outsideAllowList, unchanged.uncommitted], [[], false])
+  chmodSync(join(repo.dir, 'asset.bin'), 0o755)
+  assert.deepEqual(reportChanges(repo.dir, baseline, ['src/**']).outsideAllowList, ['asset.bin'])
+  chmodSync(join(repo.dir, 'asset.bin'), 0o644)
+  repo.write('asset.bin', 'y')
+  assert.deepEqual(reportChanges(repo.dir, baseline, ['src/**']).outsideAllowList, ['asset.bin'])
+})
+test('a file that git records as a Git LFS pointer counts as changed when no attribute gives it to Git LFS', () => {
+  const repo = scratch()
+  repo.write('asset.bin', 'version https://git-lfs.github.com/spec/v1\noid sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\nsize 1\n')
+  repo.run('add', '-A')
+  repo.run('commit', '-q', '-m', 'add asset')
+  const baseline = captureBaseline(repo.dir)
+  repo.write('asset.bin', 'x')
+  assert.deepEqual(reportChanges(repo.dir, baseline, ['src/**']).outsideAllowList, ['asset.bin'])
 })
 test('a rename is reported under both paths, spaces intact', () => {
   const repo = scratch()
