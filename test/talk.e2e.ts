@@ -1,10 +1,12 @@
 // ABOUTME: Checks the messages of a job against real Codex on an isolated daemon, with this plugin installed there as the README
-// ABOUTME: says: an answer into the running turn, and a job that ends blocked and goes on with a follow-up. Writes a log under test/results/.
+// ABOUTME: says: an answer into the running turn, a job that ends blocked and goes on with a follow-up, and a commit through
+// ABOUTME: commit_changes while the sandbox keeps .git read-only. Writes a log under test/results/.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { Daemon, discoverDaemon } from '../src/daemon.ts'
 import { startIsolated, type Isolated } from './harness.ts'
 
 const PLUGIN = join(import.meta.dirname, '..')
@@ -17,6 +19,7 @@ const cli = (isolated: Isolated, args: string[], input = ''): string => {
   const result = spawnSync(process.execPath, [CLI, ...args], { env: isolated.env, input, encoding: 'utf8', timeout: 600_000 })
   log.push(`$ cli ${args.join(' ')}${input === '' ? '' : `\n<<< ${input}`}\nexit ${result.status}\n${result.stdout}${result.stderr}`)
   assert.equal(result.status, 0, result.stderr)
+  if (/waiting on an approval/.test(result.stdout)) log.push('Approval requested in the isolated session.')
   assert.doesNotMatch(result.stdout, /waiting on an approval/)
   return result.stdout
 }
@@ -85,6 +88,45 @@ const answeredAfterTheTurn = (isolated: Isolated): void => {
   assert.match(committed(isolated, 'src/limit.ts'), new RegExp(`LIMIT = ['"]${value}['"]`))
 }
 
+// A fresh thread with one job. Require evidence of the tool call as well as the actual commit.
+const commitWithLockedGit = async (isolated: Isolated): Promise<void> => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: isolated.repo, encoding: 'utf8',
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }).trim()
+  const path = 'src/value.txt', value = token()
+  mkdirSync(join(isolated.repo, 'src'))
+  writeFileSync(join(isolated.repo, path), 'initial\n')
+  git('add', path)
+  git('commit', '-qm', 'initial value')
+  const parent = git('rev-parse', 'HEAD')
+  const id = send(isolated, 'locked', [
+    `Replace the contents of ${path} with the single line ${value}.`,
+    'Use commit_changes once with the message "update value" and that path. Never run git to commit.',
+    'Report the tool result in your final answer.',
+  ].join(' '))
+  const ended = report(isolated, id)
+  assert.match(ended, /^Outcome: completed$/m)
+  assert.equal(git('rev-parse', 'HEAD^'), parent)
+  assert.equal(git('show', 'HEAD:' + path), value)
+  assert.equal(git('log', '-1', '--format=%B'), `update value\n\nClaude-Errands-Job: ${id}`)
+  assert.equal(git('diff', '--name-only', parent, 'HEAD'), path)
+  assert.equal(git('status', '--porcelain'), '')
+
+  const home = process.env.CODEX_HOME
+  try {
+    process.env.CODEX_HOME = isolated.home
+    const daemon = new Daemon((await discoverDaemon()).socket)
+    const result = await daemon['call']('thread/read', { threadId: isolated.threadId, includeTurns: true }) as {
+      thread: { turns: { items: { type: string; tool?: string; status?: string }[] }[] }
+    }
+    const calls = result.thread.turns.flatMap(turn => turn.items).filter(item => item.type === 'mcpToolCall' && item.tool === 'commit_changes')
+    assert.deepEqual(calls.map(call => call.status), ['completed'])
+    log.push('commit_changes completed without an approval prompt.')
+  } finally {
+    if (home === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = home
+  }
+}
+
 // The README's steps, from this repository's committed state in place of GitHub's.
 const installInCodex = (home: string): void => {
   const clone = join(dirname(home), 'claude-errands')
@@ -96,10 +138,10 @@ const installInCodex = (home: string): void => {
   step('codex', 'plugin', 'add', 'claude-errands@claude-errands-local')
 }
 
-const onIsolated = async (options: { autoReview?: true }, scenario: (isolated: Isolated) => void): Promise<void> => {
+const onIsolated = async (options: { autoReview?: true; lockGit?: true }, scenario: (isolated: Isolated) => void | Promise<void>): Promise<void> => {
   const isolated = await startIsolated({ approval: 'on-request', ...options, prepare: installInCodex })
   try {
-    scenario(isolated)
+    await scenario(isolated)
   } catch (error) {
     log.push(`screen:\n${isolated.screen()}`)
     throw error
@@ -113,7 +155,8 @@ try {
   // Approvals go to the person, whom nobody plays here: a tool call that asked for one would stop the job.
   await onIsolated({}, answeredDuringTheTurn)
   await onIsolated({ autoReview: true }, answeredAfterTheTurn)
-  log.push('PASS: both scenarios')
+  await onIsolated({ lockGit: true }, commitWithLockedGit)
+  log.push('PASS: all three scenarios')
   failed = false
 } catch (error) {
   log.push(`FAIL: ${error instanceof Error ? error.stack : String(error)}`)

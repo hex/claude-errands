@@ -4,6 +4,15 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.9
+
+### Added
+- Codex can commit its own work while its sandbox keeps `.git` read-only. The Codex plugin has a second tool, `commit_changes`: Codex names the files and the message, and claude-errands makes the commit on the job's branch, outside the sandbox. It takes only files that the brief allows, adds the job's footer and leaves what you staged in other files alone. It refuses a repository with commit hooks or commit signing, and Claude commits there as before. With the approval policies `never` and `on-request`, Codex does not ask you before such a commit. It needs git 2.41 or newer. To get it, run `git pull` in the clone you installed the Codex plugin from, then `codex plugin add claude-errands@claude-errands-local`, and start a new Codex session. See "Commits for the agent" in `docs/REFERENCE.md`.
+
+### Changed
+- `wait` prints that Claude has to commit for the agent only when the job left uncommitted changes. It printed that after every job whose sandbox could not write `.git`.
+- A git directory in `/tmp` or `$TMPDIR` counts as one the agent can write, except the `.git` of the session's own folder.
+
 ## 2026.12.8
 
 ### Security

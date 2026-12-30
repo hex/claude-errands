@@ -52,6 +52,10 @@ Each command runs `git` without the variables `git rev-parse --local-env-vars` l
 
 > Your sandbox cannot write `<dir>`. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.
 
+When claude-errands can commit for the agent (see "Commits for the agent" below), the paragraph is this one instead:
+
+> Your sandbox cannot write `<dir>`. If you have claude-errands' commit_changes tool, commit with it as the brief says and do what its answer says. Without it, or for a commit it leaves to Claude, do not commit: leave the changes uncommitted and list the files and changes for each requested commit in your final answer.
+
 When the sandbox can write it, under `dangerFullAccess` or a `workspaceWrite` that covers it:
 
 > Your sandbox can write `<dir>`: commit as the brief says. A no-commit note from an earlier job in this thread does not apply.
@@ -60,7 +64,7 @@ When claude-errands cannot tell, under an external sandbox or when it cannot rea
 
 > If your sandbox can write `<dir>`, commit as the brief says; a no-commit note from an earlier job in this thread does not apply. If it cannot, leave your changes uncommitted and list the files and changes for each requested commit in your final answer.
 
-A read-only sandbox always gets the first. Under `workspaceWrite`, the directory must be inside the thread's folder or an extra writable root and outside that root's `.git` tree. A linked worktree can share a Git directory outside its own folder. The check changes no permissions. pi and omp jobs get no paragraph.
+A read-only sandbox always gets the first. Under `workspaceWrite`, the sandbox can write a directory inside the thread's folder or an extra writable root, but not in that root's `.git` tree. A directory in `/tmp` or `$TMPDIR` counts as writable too. The exceptions are a root's own `.git` and a sandbox that leaves those folders out. A linked worktree can share a Git directory outside its own folder. The check changes no permissions. pi and omp jobs get no paragraph.
 
 A `wait` on a job whose outcome is already recorded prints the recorded outcome and gathers nothing again. An outcome is stored once: a second `wait` that ends later, or one still running after `abandon`, prints the stored outcome.
 
@@ -86,13 +90,17 @@ Uncommitted changes: no
 
 Each line of the final answer starts with `>`, for Codex, pi and omp alike. `wait` leaves escape sequences and other control characters except tabs out of the answer. The other lines of the report, such as `Error` and the file paths, print as they are. `jobs/<job id>.json` keeps the answer as the agent gave it.
 
-For a job told that its sandbox cannot write the Git directory, `wait` adds this line immediately after `Uncommitted changes` in the change report.
+For a job told that its sandbox cannot write the Git directory, `wait` adds a line immediately after `Uncommitted changes` in the change report when the job leaves uncommitted changes. Files that were already modified at send time, and are the same now, do not count. For a job that claude-errands cannot commit for:
 
 > The agent could not commit because its sandbox cannot write `<dir>`. Commit the changes as listed in the final answer.
 
+For one that it can commit for:
+
+> Some changes are not committed. The agent can commit them only with commit_changes, which it may not have or which refused them. Commit the changes as listed in the final answer.
+
 `completed` means the turn completed, even if it had no final answer. Claude reads the answer to tell finished work from a question or a refusal. `blocked` means the turn completed while a message the agent marked as blocked has no answer. `wait` names those messages after the outcome and prints the change report as for `completed`. `failed` means the turn failed. `wait` prints its error and any failed checks on a worktree the agent was to create, also when a message has no answer. `no-worktree` means the turn completed but that worktree is missing or fails a check, or that the job's worktree leads git to another git directory than it did when the job was sent. `wait` prints the failed checks as the error. In either case, failed worktree checks leave no change report. Records from 2026.12.1 or earlier can also hold `done`, `question`, `declined` or `unclassified`. `wait` prints the stored word unchanged.
 
-`Resumed after a Codex server restart: yes` is printed when a restart of the Codex daemon interrupted the job's turn and Codex continued the work in a new turn; the outcome and the final answer are that turn's. A Codex turn that reads interrupted with nothing continuing it is reported `failed` once it has read that way for 5 seconds. `Outside allow-list` lists paths changed since the job's base commit, committed or not, that match no entry of the brief's allow-list. When the job's branch took in commits from another branch, by a rebase or a merge, the paths outside the allow-list that are the same now as at the newest of those commits are listed under `Brought in from <branch> at <commit>, not counted against the allow-list` instead, and `Commits` leaves that branch's commits out. A path the agent changed again, committed or not, stays under `Outside allow-list`. Only commits that a local or remote-tracking branch already held when the brief was sent count, and only when the job's branch had no commits of its own past that branch's history at send time. Files from commits that reached `main` later, or taken in by a branch that had its own earlier commits rewritten by the rebase, stay under `Outside allow-list`. The heading is printed only when it has paths. `Modified before this job` lists paths that were already modified at send time and have the same working-tree and index content now. A link is compared by its own text and a nested Git repository or a submodule by its checked-out commit (`HEAD`), so uncommitted changes inside one do not show.
+`Resumed after a Codex server restart: yes` is printed when a restart of the Codex daemon interrupted the job's turn and Codex continued the work in a new turn; the outcome and the final answer are that turn's. A Codex turn that reads interrupted with nothing continuing it is reported `failed` once it has read that way for 5 seconds. `Outside allow-list` lists paths changed since the job's base commit, committed or not, that match no entry of the brief's allow-list. When the job's branch took in commits from another branch, by a rebase or a merge, the paths outside the allow-list that are the same now as at the newest of those commits are listed under `Brought in from <branch> at <commit>, not counted against the allow-list` instead, and `Commits` leaves that branch's commits out. A path the agent changed again, committed or not, stays under `Outside allow-list`. Only commits that a local or remote-tracking branch already held when the brief was sent count, and only when the job's branch had no commits of its own past that branch's history at send time. Files from commits that reached `main` later, or taken in by a branch that had its own earlier commits rewritten by the rebase, stay under `Outside allow-list`. The heading is printed only when it has paths. `Modified before this job` lists paths that were already modified at send time and have the same working-tree and index content and the same executable bit now. A link is compared by its own text and a nested Git repository or a submodule by its checked-out commit (`HEAD`), so uncommitted changes inside one do not show.
 
 A job's agent can often write the repository's git settings and hooks, and these can name programs that git runs. claude-errands runs its own git commands with hooks, filter drivers, the file system monitor and signature checks off, and git fetches nothing for them (see [Limits](#limits) for what that changes). Claude's git commands and yours still run these programs. `wait` compares the repository's settings, the files in its `hooks` folder and those in the folder that `core.hooksPath` names with what they were when the job was sent. In a worktree the agent created, it also looks for settings and hooks that only this worktree has. If one was added, changed or removed, `wait` prints this after the outcome, with the names as `> ` lines. For such a worktree, `<folder>` reads `<repository> or its worktree <worktree>`. A hook of the `core.hooksPath` folder reads `core.hooksPath/<file>`:
 
@@ -232,7 +240,7 @@ Claude and the agent of a Codex job can each send the other a message while the 
 
 ### From the agent to Claude
 
-With this plugin installed in Codex, Codex starts `codex/server.ts`, an MCP server on stdin and stdout, and the agent gets one tool, `message_claude`:
+With this plugin installed in Codex, Codex starts `codex/server.ts`, an MCP server on stdin and stdout, and the agent gets two tools: `commit_changes` (see "Commits for the agent" below) and `message_claude`:
 
 | Argument | Meaning |
 |---|---|
@@ -306,6 +314,49 @@ The agent waits for an answer to m2. Answer with: tell errand-10efec9b-67af-4508
 ```
 
 A turn that failed ends its job `failed`, and a missing worktree ends it `no-worktree`, whatever the messages say.
+
+## Commits for the agent
+
+Codex keeps the `.git` of the folder a session works in read-only, so the agent of a job there cannot run `git commit`. With this plugin installed in Codex, the agent calls `commit_changes` instead, and claude-errands makes the commit on the job's branch, outside the sandbox. The `.git` stays read-only for the agent. pi and omp jobs do not need the tool and do not get it.
+
+| Argument | Meaning |
+|---|---|
+| `message` | The commit message. Required, and not empty. claude-errands adds the footer `Claude-Errands-Job: <job id>`. |
+| `paths` | The files to commit, relative to the worktree. Required. No folders and no globs. A path that no longer exists commits its deletion. |
+
+The tool refuses any other argument. Codex calls the tool without asking you, measured with the approval policies `never` and `on-request`. Its result is one line of JSON:
+
+```text
+{"kind":"committed","commit":"<full id>","parent":"<full id>","paths":["src/a.ts"]}
+{"kind":"refused","reason":"...","paths":["src/a.ts"],"next":"call again"}
+{"kind":"unknown","reason":"..."}
+```
+
+- `committed`: the commit is on the job's branch and changes exactly those paths. The author and committer are your git identity, as when Claude commits.
+- `refused`: this call did not move the branch. `paths` names the files the reason is about. `next` is `call again` when the agent can put the reason right, or `leave to Claude` when it cannot. When the call staged the files before it stopped, the reason says so.
+- `unknown`: the commit may or may not be on the branch. The agent does not call again and says so in its final message.
+
+### Which jobs can commit
+
+`send` decides it once, for a Codex job in a worktree that exists. Both of these must hold:
+
+- the thread's sandbox is `workspaceWrite` and can write neither the worktree's git directory nor the one it shares with other worktrees;
+- the git directory is the worktree's own `.git` folder, or its registration in the `worktrees` folder of the shared one.
+
+A job in a session that can write the git directory commits with git, as before. A talk, a job in a read-only session, and a job sent before you updated cannot use the tool. Neither can a job once `wait` has started to read its changes, so each commit is in the report.
+
+### What it refuses
+
+- a path that no entry of the brief's allow-list matches, a folder, a symbolic link, a nested repository, or a path that goes through a symbolic link;
+- a path without a change;
+- a file that is missing because of a sparse checkout, whose absence is no deletion;
+- a file with a `filter`, `ident` or `working-tree-encoding` attribute, such as a Git LFS file;
+- a path you staged another version of, any path in conflict, and a merge, rebase, cherry-pick or revert in progress;
+- a repository where `git commit` would run a hook or sign: a `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `reference-transaction` or `post-index-change` hook, any `core.hooksPath`, or `commit.gpgsign`. A hook can run the worktree's code, which the agent wrote, and claude-errands does not skip your hooks. Claude commits there;
+- a worktree that is no longer on the job's branch;
+- everything, with a git before 2.41, which cannot read attributes from a commit.
+
+What you staged in other files stays staged. The tool reads attributes from the last commit, not from the worktree, so a `.gitattributes` file the agent changed has no effect before a commit holds it.
 
 ## Talks
 
@@ -482,7 +533,7 @@ A restore that fails stays pending, and the next `wait`, `abandon` or `targets` 
 
 `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`
 
-- `jobs/<job id>.json`: the job record, mode 600: target, the exact message the agent is sent, `blockedGitDir` (the real path of the common Git directory, present only when the agent was told to leave changes uncommitted), brief paths, whether the worktree existed or the agent creates it (and then the repository), worktree, branch, base commit, content hashes of paths already modified at send time, the local and remote-tracking branches that held commits the base commit lacks at send time and the commit each pointed to, the git directory the worktree leads to and a hash of each setting and hook of the repository, allow-list, Claude session id, time sent, delivery state (`sending`, `sent`, `unknown`, or `refused` for a job that never reached the queue call), the thread's settings before and during the job and when claude-errands put them back, and the outcome once captured. A queued job's record holds only the target, the brief paths, the Claude session id, delivery state `queued`, the job it follows, the time `send --after` ran, the Claude process that ran it, Claude's permission mode then, and an outcome once settled; `drain` replaces it with a full record when it sends the job. A job settled before it went out keeps delivery state `queued`. A talk's record has `"kind": "talk"` and holds the target, the message, the file paths, the Claude session id, the time sent, the delivery state, the repository and, for a review, both full commit ids, the thread's settings before and during the talk, and the outcome. It has no worktree, branch, base or allow-list.
+- `jobs/<job id>.json`: the job record, mode 600: target, the exact message the agent is sent, `blockedGitDir` (the real path of the common Git directory, present only when the sandbox cannot write it), `commitGrant` (the git directories and the branch claude-errands commits on for the agent, present only when it can) and `commitsClosedAt` (when `wait` began to read the changes of such a job), brief paths, whether the worktree existed or the agent creates it (and then the repository), worktree, branch, base commit, content hashes of paths already modified at send time, the local and remote-tracking branches that held commits the base commit lacks at send time and the commit each pointed to, the git directory the worktree leads to and a hash of each setting and hook of the repository, allow-list, Claude session id, time sent, delivery state (`sending`, `sent`, `unknown`, or `refused` for a job that never reached the queue call), the thread's settings before and during the job and when claude-errands put them back, and the outcome once captured. A queued job's record holds only the target, the brief paths, the Claude session id, delivery state `queued`, the job it follows, the time `send --after` ran, the Claude process that ran it, Claude's permission mode then, and an outcome once settled; `drain` replaces it with a full record when it sends the job. A job settled before it went out keeps delivery state `queued`. A talk's record has `"kind": "talk"` and holds the target, the message, the file paths, the Claude session id, the time sent, the delivery state, the repository and, for a review, both full commit ids, the thread's settings before and during the talk, and the outcome. It has no worktree, branch, base or allow-list.
 - `jobs/<job id>.brief.md`: the copy of the brief, or of the file of a talk, that the agent reads.
 - `messages/<job id>/<message id>.json`: a message from the job's agent, mode 600: the job, thread, turn and call it came from, its text, whether the agent marked it as blocked, and the times it arrived, Claude acknowledged it and a `tell` answered it. `messages/<job id>/polls.json` exists only between a `wait` that stopped on a message and the next one, and holds the counts it goes on from.
 - `targets/<Claude session id>.json`: the remembered thread for that session.
@@ -520,6 +571,9 @@ A restore that fails stays pending, and the next `wait`, `abandon` or `targets` 
 - `send` refuses a thread whose status is `notLoaded`, with no job id: the daemon would accept the job into a queue nothing runs. It refuses no other status. Closing a Codex session does not unload its thread at once: the thread stays loaded and `idle` for about a minute, `send` accepts it, and the job runs with no pane to answer an approval. A thread that unloads in the milliseconds between that check and the queue call gets a job id, and `wait` then reports it as parked on an unloaded thread at its first poll.
 - The closed-thread behaviour above is measured only on codex-cli 0.167.0, which is outside the versions this page lists as supported.
 - A job that ends `completed` lets the job queued behind it go out even when it left uncommitted changes, or could not commit because its sandbox cannot write the Git directory. The next job then starts on top of that work.
+- claude-errands cannot read the `$TMPDIR` of the Codex daemon. To tell whether the agent can write a git directory, it takes its own `$TMPDIR` and `/var/folders` for it.
+- `commit_changes` does not read `.gitignore`. It commits an ignored file when the agent names it and the brief allows it.
+- `commit_changes` trusts a repository's git directory as your own git does. When a session that could write it has changed it before, those changes count.
 - A `drain` stopped at its 2-minute limit while it sends a job leaves that job as a stopped `send` leaves one, with delivery state `sending`. A `wait` that started before the drain sent the job keeps reading the record until its time limit and prints `still running`; the next `wait` reports what the session shows.
 - Jobs that a Claude Code process queued and that are still queued when it exits never go out: no other process drains them, not even one that later gets the same process id, unless it started within the second in which `send --after` queued the job: `ps` gives start times to the second. `wait` shows them as queued, and `abandon` clears them.
 - A failed `send` does not prove the daemon rejected the job. The record is kept with delivery state `unknown`, the job is never sent twice, and `wait` reports what the daemon shows. `abandon` on a record a crashed `send` left at `sending` also records `unknown`.

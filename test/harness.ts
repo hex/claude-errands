@@ -47,9 +47,10 @@ const ownedDaemonPids = (home: string): number[] =>
 
 // With parentFolder, Codex runs with no extra writable directory in a git folder of that name, which holds the
 // repository and ignores it and a worktrees/ directory. With tmpWritable false, the workspace sandbox leaves out /tmp and
-// $TMPDIR, which hold the scratch root, so a folder beside the repository is outside the sandbox. autoReview has Codex's reviewer
-// answer approval requests in place of the person. prepare runs on the Codex home before Codex starts.
-export const startIsolated = async (options: { approval: 'never' | 'on-request'; profile?: ':workspace'; parentFolder?: string; tmpWritable?: false; autoReview?: true; prepare?: (home: string) => void }): Promise<Isolated> => {
+// $TMPDIR, which hold the scratch root, so a folder beside the repository is outside the sandbox. With lockGit, the sandbox
+// keeps the repository's .git read-only. autoReview has Codex's reviewer answer approval requests in place of the person.
+// prepare runs on the Codex home before Codex starts.
+export const startIsolated = async (options: { approval: 'never' | 'on-request'; profile?: ':workspace'; parentFolder?: string; tmpWritable?: false; lockGit?: true; autoReview?: true; prepare?: (home: string) => void }): Promise<Isolated> => {
   const version = sh(CODEX, ['--version']).trim()
   if (version !== 'codex-cli 0.180.0') throw new Error(`${CODEX} is ${version}, expected codex-cli 0.180.0`)
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-errands-e2e-')))
@@ -111,7 +112,7 @@ export const startIsolated = async (options: { approval: 'never' | 'on-request';
     sh('tmux', ['new-session', '-d', '-s', session, '-x', '200', '-y', '50',
       'env', `CODEX_HOME=${home}`, `XDG_STATE_HOME=${state}`, CODEX, '--no-alt-screen', ...(options.profile ? [] : ['-s', 'workspace-write']), '-a', options.approval,
       // The workspace sandbox keeps the .git of the folder Codex runs in read-only; jobs that commit there need it writable.
-      ...(folder === undefined && !options.profile ? ['--add-dir', join(repo, '.git')] : []), '-C', codexDir])
+      ...(folder === undefined && !options.profile && options.lockGit !== true ? ['--add-dir', join(repo, '.git')] : []), '-C', codexDir])
     process.env.CODEX_HOME = home
     // The folder-trust prompt can replace the composer seconds after it first shows, so it is answered whenever it is
     // on screen. Before its first message the session's thread is the only one loaded; Codex loads a second,

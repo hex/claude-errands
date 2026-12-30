@@ -2,9 +2,9 @@
 // ABOUTME: Also checks a brief's workspace before sending and a created worktree after the turn, and finds a worktree's open job.
 import { setTimeout as pause } from 'node:timers/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { JobMode, JobSettings, SandboxPolicy, ThreadSettings } from './access.ts'
 import type { Workspace } from './brief.ts'
 import { branchesAhead, captureBaseline, type Baseline, type ChangeReport } from './changes.ts'
@@ -31,7 +31,15 @@ export type Job = {
   sessionId: string | null; sentAt: string; delivery: SentDelivery; outcome: Outcome | null
   // Absent from records written before it was noted.
   gitSetup?: GitSetup
+  // Absent when no commit is made on the agent's behalf.
+  commitGrant?: CommitGrant
+  // When the changes began to be read for the outcome. No commit is made on the agent's behalf from then on.
+  commitsClosedAt?: string
 }
+
+// Where claude-errands commits for a job's agent, which cannot write there itself: the git directory of the job's worktree, the one
+// it shares with the repository's other worktrees, both by their real paths, and the job's branch.
+export type CommitGrant = { gitDir: string; commonDir: string; branch: string }
 
 // Claude's permission mode when send --after queued the job, read as send reads it, or why it was not known.
 export type QueueAccess = { kind: 'known'; mode: JobMode; networkAllowed: boolean } | { kind: 'unknown'; reason: string }
@@ -182,9 +190,10 @@ const updateSentJob = (id: string, change: (current: SentJob) => SentJob | undef
     return change(current)
   })
 
-// The message the agent is sent, which opens with the job's commit rule, and the Git directory its sandbox cannot write, if any.
-export const recordCommitRule = (id: string, message: string, blockedGitDir: string | undefined): void => {
-  updateSentJob(id, current => ({ ...current, message, ...(blockedGitDir === undefined ? {} : { blockedGitDir }) }))
+// The message the agent is sent, which opens with the job's commit rule, the Git directory its sandbox cannot write, if any, and the
+// grant to commit there on its behalf, if any.
+export const recordCommitRule = (id: string, message: string, blockedGitDir: string | undefined, commitGrant: CommitGrant | undefined): void => {
+  updateSentJob(id, current => ({ ...current, message, ...(blockedGitDir === undefined ? {} : { blockedGitDir }), ...(commitGrant === undefined ? {} : { commitGrant }) }))
 }
 
 export const recordDelivery = (id: string, delivery: 'sent' | 'unknown'): void => {
@@ -515,7 +524,7 @@ const within = (outer: string, inner: string): boolean => {
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
 }
 
-// Whether a thread's sandbox lets its agent write the repository's common Git directory, git, the directory's real path.
+// Whether a thread's sandbox lets its agent write a Git directory, git, by its real path.
 // unknown when claude-errands cannot tell: an external sandbox, or a thread that reports none.
 export type GitAccess = { kind: 'writable' | 'blocked' | 'unknown'; git: string }
 
@@ -526,12 +535,20 @@ const rootsWrite = (roots: string[], path: string): boolean => roots.some(root =
 // A sandbox's extra writable roots that exist, canonical.
 const canonicalRoots = (roots: string[]): string[] => roots.filter(root => existsSync(root)).map(root => realpathSync(root))
 
+// The temporary folders a workspaceWrite sandbox lets its agent write beside its roots. Its $TMPDIR is the Codex daemon's, which
+// claude-errands cannot read: this process's stands in for it, with the folder that holds the ones macOS gives each user.
+const temporaryRoots = (sandbox: { excludeSlashTmp: boolean; excludeTmpdirEnvVar: boolean }): string[] =>
+  canonicalRoots([...(sandbox.excludeSlashTmp ? [] : ['/tmp']), ...(sandbox.excludeTmpdirEnvVar ? [] : [tmpdir(), '/var/folders'])])
+
 const commitAccess = (cwd: string, sandbox: SandboxPolicy | undefined, git: string): GitAccess => {
   switch (sandbox?.type) {
     case 'readOnly': return { kind: 'blocked', git }
     case 'dangerFullAccess': return { kind: 'writable', git }
     case 'workspaceWrite': {
-      return { kind: rootsWrite([cwd, ...sandbox.writableRoots], git) ? 'writable' : 'blocked', git }
+      const roots = [cwd, ...sandbox.writableRoots]
+      // Codex keeps a root's own .git locked in a temporary folder too.
+      const temporary = temporaryRoots(sandbox).some(root => within(root, git)) && !roots.some(root => within(join(root, '.git'), git))
+      return { kind: temporary || rootsWrite(roots, git) ? 'writable' : 'blocked', git }
     }
     // External sandboxes do not describe their filesystem rules.
     case 'externalSandbox':
@@ -540,11 +557,58 @@ const commitAccess = (cwd: string, sandbox: SandboxPolicy | undefined, git: stri
   }
 }
 
-export const gitAccess = (cwd: string, sandbox: SandboxPolicy | undefined, commonDir: string): GitAccess => {
+export const gitAccess = (cwd: string, sandbox: SandboxPolicy | undefined, gitDir: string): GitAccess => {
   const policy = sandbox?.type === 'workspaceWrite'
     ? { ...sandbox, writableRoots: canonicalRoots(sandbox.writableRoots) }
     : sandbox
-  return commitAccess(realpathSync(cwd), policy, realpathSync(commonDir))
+  return commitAccess(realpathSync(cwd), policy, realpathSync(gitDir))
+}
+
+// Whether a git directory, named by its real path, is this worktree's and git takes commonDir for the one it shares: its .git
+// directory, or the registration of a linked worktree in the common git directory, whose gitdir file leads back to the worktree's
+// .git file, also by a path relative to the registration. Only who can write the common git directory can make one there. The
+// worktree's own .git file does not count: the job's agent may be able to write it.
+const belongsTo = (worktree: string, { gitDir, commonDir }: Pick<CommitGrant, 'gitDir' | 'commonDir'>): boolean => {
+  if (!existsSync(gitDir) || realpathSync(gitDir) !== gitDir || !statSync(gitDir).isDirectory()) return false
+  const inWorktree = join(worktree, '.git')
+  const back = join(gitDir, 'gitdir')
+  const inPlace = gitDir === inWorktree
+    ? gitDir === commonDir
+    : dirname(gitDir) === join(commonDir, 'worktrees') && existsSync(back) && resolve(gitDir, readFileSync(back, 'utf8').trim()) === inWorktree
+  return inPlace && commonGitDir({ gitDir }) === commonDir
+}
+
+// The grant to commit for the agent of a job sent to a thread that works in cwd, or undefined. access: what sandbox, from the same
+// read, lets the agent write of the common git directory. The worktree's .git file, which the agent can have written, may lead to a
+// git directory it made, or to another repository of the person.
+export const commitGrantFor = (job: Pick<Job, 'workspace' | 'worktree' | 'branch'>, cwd: string, sandbox: SandboxPolicy | undefined, access: GitAccess): CommitGrant | undefined => {
+  if (job.workspace.kind !== 'existing' || sandbox?.type !== 'workspaceWrite' || access.kind !== 'blocked') return undefined
+  const gitDir = realpathSync(git(job.worktree, 'rev-parse', '--absolute-git-dir').trim())
+  const grant = { gitDir, commonDir: access.git, branch: job.branch }
+  return gitAccess(cwd, sandbox, gitDir).kind === 'blocked' && belongsTo(job.worktree, grant) ? grant : undefined
+}
+
+const INSTEAD_OF_COMMITTING = 'leave your changes uncommitted and list the files and changes for each requested commit in your final answer'
+
+// Runs what commits for a job's agent while the job is open for it, under the job's lock, so that a commit is either in the change
+// report or refused. run is synchronous, as the lock is released when it returns, and must not take the lock again. What it throws
+// goes through. reason is for the agent to read.
+export const withCommitGrant = <T>(jobId: string, run: (job: SentJob, grant: CommitGrant) => T): { kind: 'ran'; result: T } | { kind: 'refused'; reason: string } => withJobLock(jobId, () => {
+  const refused = (reason: string) => ({ kind: 'refused', reason }) as const
+  const job = loadRecord(jobId)
+  if (isTalk(job)) return refused(`job ${jobId} is a talk, which changes no file, so there is nothing of it to commit`)
+  if (job.delivery === 'queued' || job.delivery === 'refused') return refused(`job ${jobId} never reached an agent (its delivery is ${job.delivery}), so there is nothing of it to commit`)
+  const { commitGrant, commitsClosedAt, outcome, worktree } = job
+  if (commitGrant === undefined) return refused(`job ${jobId} was sent without a grant to commit with this tool; follow what its message says about commits`)
+  if (outcome !== null) return refused(`job ${jobId} has already ended ${outcome.kind}; ${INSTEAD_OF_COMMITTING}`)
+  if (commitsClosedAt !== undefined) return refused(`the commits of job ${jobId} are closed, because Claude is reading its changes; ${INSTEAD_OF_COMMITTING}`)
+  if (!belongsTo(worktree, commitGrant)) return refused(`the git directory ${commitGrant.gitDir} no longer belongs to the worktree ${worktree}; ${INSTEAD_OF_COMMITTING}`)
+  return { kind: 'ran', result: run(job, commitGrant) }
+})
+
+// Ends the commits on the agent's behalf before the changes are read, and leaves a job without a grant as it is.
+export const closeCommits = (id: string): void => {
+  updateSentJob(id, current => current.commitGrant === undefined || current.commitsClosedAt !== undefined ? undefined : { ...current, commitsClosedAt: new Date().toISOString() })
 }
 
 // Whether a thread working in cwd is working on this worktree: the same directory, or one inside it.

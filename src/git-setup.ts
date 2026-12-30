@@ -1,9 +1,10 @@
 // ABOUTME: Records what decides which programs git runs in a job's repository when the job is sent, and names what changed since.
-// ABOUTME: claude-errands runs none of those programs itself (see git.ts); Claude and the person do when they use git there.
+// ABOUTME: claude-errands runs none of those programs itself (see git.ts); Claude and the person do when they use git there. Also names
+// ABOUTME: those that git commit would run, for a commit made without them.
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { commonGitDir, git, gitResult } from './git.ts'
+import { commonGitDir, git, gitResult, type Repository } from './git.ts'
 
 // folder: the job's worktree, or the repository of a worktree the agent creates. gitDir: the git directory it leads to.
 // digests: one for each setting of the repository's own configuration and each hook, under the name a person knows it by. A
@@ -12,20 +13,29 @@ export type GitSetup = { folder: string; gitDir: string; digests: Record<string,
 
 const digest = (content: string | Buffer): string => createHash('sha256').update(content).digest('hex')
 
+// What git config prints for each setting it finds, with the setting's scope. The values that git.ts passes itself have the scope
+// "command".
+const scopedSettings = (repository: Repository, ...args: string[]): { scope: string; printed: string }[] => {
+  const fields = git(repository, 'config', '--show-scope', '-z', ...args).split('\0')
+  const settings: { scope: string; printed: string }[] = []
+  for (let index = 0; index + 1 < fields.length; index += 2) settings.push({ scope: fields[index] ?? '', printed: fields[index + 1] ?? '' })
+  return settings
+}
+
+// What scopedSettings gives as printed for a listing: a name, or a name and a value with a line break between them.
+const nameOf = (entry: string): string => entry.split('\n', 1)[0] ?? ''
+const valueOf = (entry: string): string => entry.slice(entry.indexOf('\n') + 1)
+
 // The settings of the repository's own files, with what those include. Left out is what git push -u and git worktree add write
 // for a branch: the ref it merges, whether it rebases, and a remote the settings define. Any other remote is a path or an address.
 const repositorySettings = (folder: string): Map<string, string[]> => {
-  const fields = git(folder, 'config', '--list', '--show-scope', '-z').split('\0')
   const settings = new Map<string, string[]>()
-  // Alternating scope and entry. An entry is a name, or a name and a value with a line break between them.
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const entry = fields[index + 1] ?? ''
-    const [name = ''] = entry.split('\n', 1)
-    if (!['local', 'worktree'].includes(fields[index] ?? '')) continue
-    settings.set(name, [...settings.get(name) ?? [], entry])
+  for (const { scope, printed } of scopedSettings(folder, '--list')) {
+    if (!['local', 'worktree'].includes(scope)) continue
+    settings.set(nameOf(printed), [...settings.get(nameOf(printed)) ?? [], printed])
   }
   const namesRemote = (entry: string): boolean => {
-    const remote = entry.slice(entry.indexOf('\n') + 1)
+    const remote = valueOf(entry)
     return remote === '.' || settings.has(`remote.${remote}.url`)
   }
   return new Map([...settings].filter(([name, entries]) => !/^branch\..+\.(merge|rebase)$/s.test(name) && !(/^branch\..+\.remote$/s.test(name) && entries.every(namesRemote))))
@@ -35,8 +45,7 @@ const repositorySettings = (folder: string): Map<string, string[]> => {
 // core.hooksPath names. The value that git.ts passes on the command line is left out.
 const hookFolders = (folder: string): Map<string, string> => {
   const folders = new Map([[join(commonGitDir(folder), 'hooks'), 'hooks']])
-  const fields = git(folder, 'config', '--show-scope', '--type=path', '-z', '--get-all', 'core.hooksPath').split('\0')
-  const configured = fields.filter((_, index) => index % 2 === 1 && fields[index - 1] !== 'command').at(-1) ?? ''
+  const configured = scopedSettings(folder, '--type=path', '--get-all', 'core.hooksPath').findLast(({ scope }) => scope !== 'command')?.printed ?? ''
   if (configured !== '' && !folders.has(resolve(folder, configured))) folders.set(resolve(folder, configured), 'core.hooksPath')
   return folders
 }
@@ -94,4 +103,27 @@ export const gitSetupChange = (before: GitSetup): GitSetupChange => {
 export const setupOnlyIn = (worktree: string, before: GitSetup): string[] => {
   if (!existsSync(join(worktree, '.git')) || gitResult(worktree, ['rev-parse', '--git-dir']).status !== 0) return []
   return Object.entries(readGitSetup(worktree).digests).filter(([name, value]) => before.digests[name] !== value).map(([name]) => name)
+}
+
+// The hooks git runs for a commit.
+const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'reference-transaction', 'post-index-change']
+
+// Whether git would run this file as a hook. As in git, a file this process may not execute, or cannot reach, is none.
+const runsAsHook = (path: string): boolean => {
+  try { accessSync(path, constants.X_OK) } catch { return false }
+  return statSync(path).isFile()
+}
+
+// The hooks, the core.hooksPath and the signing by which git commit would run a program in a repository, sorted, under the names a
+// person knows them by. core.hooksPath counts wherever it leads: with it set, git reads no hook of the repository's own folder.
+export const commitPrograms = (repository: Repository): string[] => {
+  const hooks = join(commonGitDir(repository), 'hooks')
+  const settings = scopedSettings(repository, '--list').filter(({ scope }) => scope !== 'command').map(({ printed }) => printed)
+  const hookEvents = settings.filter(entry => /^hook\..+\.event$/s.test(nameOf(entry)) && COMMIT_HOOKS.includes(valueOf(entry))).map(nameOf)
+  return [...new Set([
+    ...COMMIT_HOOKS.filter(name => runsAsHook(join(hooks, name))).map(name => `hooks/${name}`),
+    ...hookEvents,
+    ...(settings.some(entry => nameOf(entry) === 'core.hookspath') ? ['core.hooksPath'] : []),
+    ...(git(repository, 'config', '--type=bool', '--default=false', '--get', 'commit.gpgsign').trim() === 'true' ? ['commit.gpgsign'] : []),
+  ])].sort()
 }

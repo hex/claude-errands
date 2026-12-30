@@ -24,8 +24,10 @@ test('Codex starts the message server from the plugin folder, and Claude Code fi
 })
 
 test('Codex loads its own skills, none of them one written for Claude', () => {
-  const skills = readdirSync(join(root, codex.skills))
-  assert.deepEqual(skills, ['message-claude'])
-  assert.match(readFileSync(join(root, codex.skills, 'message-claude', 'SKILL.md'), 'utf8'), /^---\nname: message-claude\ndescription: Use /)
+  const skills = readdirSync(join(root, codex.skills)).sort()
+  assert.deepEqual(skills, ['commit-changes', 'message-claude'])
+  for (const name of skills) {
+    assert.match(readFileSync(join(root, codex.skills, name, 'SKILL.md'), 'utf8'), new RegExp(`^---\\nname: ${name}\\ndescription: Use `))
+  }
   assert.deepEqual(readdirSync(join(root, 'skills')).filter(name => skills.includes(name)), [])
 })

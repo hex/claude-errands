@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { setTimeout as pause } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Daemon } from '../src/daemon.ts'
 import type { JobSettings, SandboxPolicy } from '../src/access.ts'
-import type { RecordedSettings } from '../src/job.ts'
+import type { CommitGrant, RecordedSettings } from '../src/job.ts'
 import type { FakeState } from './fake-daemon.ts'
 import type { DrainReport } from '../types/index.d.ts'
 
@@ -110,7 +110,7 @@ const startDaemon = async (t: TestContext, initial: FakeState) => {
 
 const NOT_LOADED = { type: 'notLoaded' }
 
-type JobRecord = { gitSetup?: unknown; id: string; message: string; blockedGitDir?: string; settings: RecordedSettings; delivery: string; outcome: { kind: string; error: string | null } | null }
+type JobRecord = { gitSetup?: unknown; id: string; message: string; blockedGitDir?: string; commitGrant?: CommitGrant; settings: RecordedSettings; delivery: string; outcome: { kind: string; error: string | null } | null }
 
 const records = (state: string): JobRecord[] => readdirSync(join(state, 'claude-errands', 'jobs')).filter(name => name.endsWith('.json'))
   .map(name => JSON.parse(readFileSync(join(state, 'claude-errands', 'jobs', name), 'utf8')) as JobRecord)
@@ -719,6 +719,131 @@ test('a job is told before the brief whether its agent can commit', async t => {
   }
 })
 
+// The sandbox of a thread that writes its folder and nothing else.
+const folderOnly: SandboxPolicy = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
+
+// A repository with the job's worktree below it on branch job1, where a thread that works in the repository can write the worktree.
+const linkedWithBrief = (t: TestContext): { repo: string; worktree: string; brief: string } => {
+  const { worktree: repo } = repoWithBrief(t)
+  const worktree = join(repo, 'worktrees', 'job1')
+  writeFileSync(join(repo, '.git', 'info', 'exclude'), '/worktrees/\n/planted/\n')
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'job1', worktree])
+  const brief = join(temp(t), 'brief.md')
+  writeFileSync(brief, ['# Job: one', '## Worktree', worktree, 'Branch: job1', '', '## Allowed paths', '- src/**', '', '## Test command', '`true`', '', '## Rules', 'None.', '', '## Work', 'Reply.', ''].join('\n'))
+  return { repo, worktree, brief }
+}
+
+const lockedRule = (git: string) => `Your sandbox cannot write ${git}. If you have claude-errands' commit_changes tool, commit with it as the brief says and do what its answer says. Without it, or for a commit it leaves to Claude, do not commit: leave the changes uncommitted and list the files and changes for each requested commit in your final answer.`
+const blockedRule = (git: string) => `Your sandbox cannot write ${git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`
+const writableRule = (git: string) => `Your sandbox can write ${git}: commit as the brief says. A no-commit note from an earlier job in this thread does not apply.`
+
+type Sending = { cwd: string; brief: string; sandbox: SandboxPolicy; rule: string; grant?: CommitGrant }
+const sendings: [name: string, prepare: (t: TestContext) => Sending][] = [
+  ['records a grant for the .git directory of the folder the thread works in', t => {
+    const { worktree, brief } = repoWithBrief(t)
+    const git = join(worktree, '.git')
+    return { cwd: worktree, brief, sandbox: folderOnly, rule: lockedRule(git), grant: { gitDir: git, commonDir: git, branch: 'main' } }
+  }],
+  ['records a grant for a worktree below the folder the thread works in', t => {
+    const { repo, brief } = linkedWithBrief(t)
+    const git = join(repo, '.git')
+    return { cwd: repo, brief, sandbox: folderOnly, rule: lockedRule(git), grant: { gitDir: join(git, 'worktrees', 'job1'), commonDir: git, branch: 'job1' } }
+  }],
+  ['records no grant for a read-only sandbox', t => {
+    const { worktree, brief } = repoWithBrief(t)
+    return { cwd: worktree, brief, sandbox: { type: 'readOnly', networkAccess: false }, rule: blockedRule(join(worktree, '.git')) }
+  }],
+  ['records no grant for a git directory the agent can write', t => {
+    const { repo, brief } = linkedWithBrief(t)
+    const git = join(repo, '.git')
+    return { cwd: repo, brief, sandbox: { ...folderOnly, writableRoots: [git] }, rule: writableRule(git) }
+  }],
+  ['records no grant for a worktree the agent creates', t => {
+    const { repo, worktree, brief } = linkedWithBrief(t)
+    execFileSync('git', ['-C', repo, 'worktree', 'remove', worktree])
+    writeFileSync(brief, readFileSync(brief, 'utf8').replace('Branch: job1', `Branch: job2\nRepo: ${repo}\nBase: main`))
+    const git = join(repo, '.git')
+    return { cwd: repo, brief, sandbox: { ...folderOnly, writableRoots: [git] }, rule: writableRule(git) }
+  }],
+  // It names the locked common directory, and leads back to the worktree.
+  ['records no grant when the .git file leads to a git directory the agent can write', t => {
+    const { repo, worktree, brief } = linkedWithBrief(t)
+    const git = join(repo, '.git')
+    cpSync(join(git, 'worktrees', 'job1'), join(repo, 'planted'), { recursive: true })
+    writeFileSync(join(repo, 'planted', 'commondir'), `${git}\n`)
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(repo, 'planted')}\n`)
+    return { cwd: repo, brief, sandbox: folderOnly, rule: blockedRule(git) }
+  }],
+  // Nothing says that the agent can write the copy: a thread's $TMPDIR can be a folder that claude-errands does not know of.
+  ['records no grant when the .git file leads to a copy of its git directory outside the repository', t => {
+    const { repo, worktree, brief } = linkedWithBrief(t)
+    const git = join(repo, '.git')
+    const copy = join(temp(t), 'job1')
+    cpSync(join(git, 'worktrees', 'job1'), copy, { recursive: true })
+    writeFileSync(join(copy, 'commondir'), `${git}\n`)
+    writeFileSync(join(worktree, '.git'), `gitdir: ${copy}\n`)
+    return { cwd: repo, brief, sandbox: folderOnly, rule: blockedRule(git) }
+  }],
+  ['records no grant when the .git file leads to another repository', t => {
+    const { repo, worktree, brief } = linkedWithBrief(t)
+    const { worktree: other } = repoWithBrief(t)
+    execFileSync('git', ['-C', other, 'checkout', '-q', '-b', 'job1'])
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(other, '.git')}\n`)
+    return { cwd: repo, brief, sandbox: folderOnly, rule: blockedRule(join(other, '.git')) }
+  }],
+]
+for (const [name, prepare] of sendings) {
+  test(`send ${name}, and gives the agent the rule that goes with it`, async t => {
+    const { cwd, brief, sandbox, rule, grant } = prepare(t)
+    const codex = await startDaemon(t, holding(idle(cwd), { ...prior, sandbox }))
+    const result = codex.send(brief, 'Keep settings.')
+    assert.equal(result.status, 0, result.stderr)
+    const record = onlyRecord(codex.state)
+    assert.deepEqual(record.commitGrant, grant)
+    assert.equal(record.message.split('\n\n', 1)[0], rule)
+  })
+}
+
+// Opens a named pipe for writing once a process reads it, which stays in that read until the writer closes.
+const openOnceRead = async (pipe: string): Promise<number> => {
+  const deadline = Date.now() + 15_000
+  for (;;) {
+    try {
+      return openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK)
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENXIO')) throw error
+      if (Date.now() > deadline) throw new Error(`nothing read ${pipe} within 15 s`, { cause: error })
+    }
+    await pause(20)
+  }
+}
+
+test('a commit that comes while wait reads the changes is refused', async t => {
+  const { worktree, brief } = repoWithBrief(t)
+  // Uncommitted at the send and outside the allow-list, so wait reads its content.
+  const notes = join(worktree, 'notes')
+  writeFileSync(notes, 'before\n')
+  const launched = holding(idle(worktree), { ...prior, sandbox: folderOnly })
+  const codex = await startDaemon(t, launched)
+  assert.equal(codex.send(brief, 'Keep settings.').status, 0)
+  const { id } = onlyRecord(codex.state)
+  const commit = () => codex.protocol(`
+    import { withCommitGrant } from './src/job.ts'
+    console.log(JSON.stringify(withCommitGrant(process.argv[2], () => 'committed')))
+  `, id)
+  assert.deepEqual(commit(), { kind: 'ran', result: 'committed' })
+  rmSync(notes)
+  execFileSync('mkfifo', [notes])
+  codex.write({ ...launched, turns: [turnFor(id, 'completed')] })
+  const waiting = codex.startCli('wait', id, '--interval', '60', '--timeout', '30')
+  const writer = await openOnceRead(notes)
+  const answer = commit()
+  closeSync(writer)
+  const waited = await waiting
+  assert.deepEqual(answer, { kind: 'refused', reason: `the commits of job ${id} are closed, because Claude is reading its changes; leave your changes uncommitted and list the files and changes for each requested commit in your final answer` })
+  assert.deepEqual([waited.status, waited.stderr, onlyRecord(codex.state).outcome?.kind], [0, '', 'completed'])
+})
+
 test('a create job goes to a thread working in its repository only when the thread lists the git directory as a writable root', async t => {
   for (const listed of [true, false]) {
     const repo = temp(t)
@@ -755,13 +880,48 @@ test('wait reports that the agent could not commit', async t => {
     const sent = codex.cli('send', brief, '--target', THREAD)
     assert.equal(sent.status, 0, sent.stderr)
     const id = sent.stdout.trim()
+    writeFileSync(join(worktree, 'made'), 'made\n')
     codex.write({ ...idle(worktree), turns: [turnFor(id, 'completed')] })
     const result = codex.cli('wait', id)
     assert.equal(result.status, 0, result.stderr)
-    if (blocked) assert.ok(result.stdout.includes('Uncommitted changes: no\n' + commitNote(join(worktree, '.git')) + '\n'))
+    if (blocked) assert.ok(result.stdout.includes('Uncommitted changes: yes\n' + commitNote(join(worktree, '.git')) + '\n'))
     else assert.doesNotMatch(result.stdout, /could not commit/)
   }
 })
+
+const grantNote = 'Some changes are not committed. The agent can commit them only with commit_changes, which it may not have or which refused them. Commit the changes as listed in the final answer.'
+
+for (const [kind, sandbox, note] of [
+  ['a job with a grant', folderOnly, () => grantNote],
+  ['a job without one', prior.sandbox, commitNote],
+] as const) {
+  test(`wait says of ${kind} that changes are not committed only when they were made since the send`, async t => {
+    for (const change of ['none', 'the same file again', 'another file'] as const) {
+      const { worktree, brief } = repoWithBrief(t)
+      mkdirSync(join(worktree, 'src'))
+      writeFileSync(join(worktree, 'src', 'before'), 'one\n')
+      const launched = holding(idle(worktree), { ...prior, sandbox })
+      const codex = await startDaemon(t, launched)
+      assert.equal(codex.send(brief, 'Keep settings.').status, 0)
+      const { id } = onlyRecord(codex.state)
+      if (change !== 'none') writeFileSync(join(worktree, 'src', change === 'another file' ? 'new' : 'before'), 'two\n')
+      codex.write({ ...launched, turns: [turnFor(id, 'completed')] })
+      const reported = () => {
+        const result = codex.cli('wait', id, '--interval', '60', '--timeout', '30')
+        assert.equal(result.status, 0, result.stderr)
+        return result.stdout.slice(result.stdout.indexOf('Uncommitted changes: '))
+      }
+      const withNote = `Uncommitted changes: yes\n${note(join(worktree, '.git'))}\n`
+      assert.equal(reported(), change === 'none' ? 'Uncommitted changes: yes\n' : withNote)
+      // A stored report without the field cannot tell.
+      const path = join(codex.state, 'claude-errands', 'jobs', `${id}.json`)
+      const { outcome: { changes: { uncommittedSinceSend, ...changes }, ...outcome }, ...record } = JSON.parse(readFileSync(path, 'utf8'))
+      assert.equal(uncommittedSinceSend, change !== 'none')
+      writeFileSync(path, JSON.stringify({ ...record, outcome: { ...outcome, changes } }))
+      assert.equal(reported(), withNote)
+    }
+  })
+}
 
 test('a job whose commit paragraph cannot be built is refused before its settings change', async t => {
   for (const decision of [applied, 'Keep settings.']) {
@@ -807,7 +967,7 @@ for (const status of ['completed', 'failed']) {
     const { codex, id, worktree } = await widened(t)
     codex.write(holding({ ...idle(worktree), turns: [turnFor(id, status)], requestId: 1 }))
     const error = status === 'failed' ? 'Error: turn status failed: null\n' : ''
-    const expected = `Job: ${id}\nOutcome: ${status}\n${error}Settings widened and restored.\nFinal answer:\n> Finished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n${commitNote(join(worktree, '.git'))}\n`
+    const expected = `Job: ${id}\nOutcome: ${status}\n${error}Settings widened and restored.\nFinal answer:\n> Finished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`
     for (let i = 0; i < 2; i++) {
       const result = codex.cli('wait', id)
       assert.deepEqual([result.status, result.stderr, result.stdout], [0, '', expected])
@@ -1006,7 +1166,7 @@ test('settings restore failure keeps the report and targets retries the settled 
   const failed = codex.cli('wait', id)
   const pending = 'daemon thread/settings/update failed: {"code":-32600,"message":"update refused"}'
   assert.deepEqual([failed.status, failed.stderr], [1, `claude-errands: thread thread-a job ${id} still needs its settings restored because ${pending}\n`])
-  assert.equal(failed.stdout, `Job: ${id}\nOutcome: completed\nSettings widened and not yet restored.\nFinal answer:\n> Finished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n${commitNote(join(worktree, '.git'))}\n`)
+  assert.equal(failed.stdout, `Job: ${id}\nOutcome: completed\nSettings widened and not yet restored.\nFinal answer:\n> Finished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
   assert.deepEqual(onlyRecord(codex.state).settings, { kind: 'widened', prior, applied, pending, restoredAt: null })
   codex.write(holding(idle(worktree)))
   const retried = codex.cli('targets')
@@ -1361,7 +1521,7 @@ test('drain settles a job whose turn ended, with no wait running, and sends the 
   codex.write(launched(worktree, [turnOf(first, 'completed'), turnOf(next, 'completed')]))
   const waited = await waiting
   assert.deepEqual([waited.status, waited.stderr], [0, ''])
-  assert.equal(waited.stdout, `Job ${next} is queued behind job ${first}.\nJob: ${next}\nOutcome: completed\nSettings unchanged. The thread's settings already cover the job.\nFinal answer:\n> Finished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n${commitNote(join(worktree, '.git'))}\n`)
+  assert.equal(waited.stdout, `Job ${next} is queued behind job ${first}.\nJob: ${next}\nOutcome: completed\nSettings unchanged. The thread's settings already cover the job.\nFinal answer:\n> Finished.\nCommits:\n  none\nOutside allow-list:\n  none\nModified before this job:\n  none\nUncommitted changes: no\n`)
 })
 
 // Each ending does what the agent did in the worktree and gives the status its turn ended with.

@@ -4,11 +4,11 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { beforeEach, test } from 'node:test'
-import { loadRecord, loadSentJob, loadTalk, pendingTalks, queueEntries, recordTalkSettings, saveTalk, settleTalk, storedJobs, storedTalks, type TalkJob } from '../src/job.ts'
+import { closeCommits, loadRecord, loadSentJob, loadTalk, pendingTalks, queueEntries, recordTalkSettings, saveQueuedJob, saveTalk, settleTalk, storedJobs, storedTalks, withCommitGrant, type TalkJob } from '../src/job.ts'
 import type { SandboxPolicy } from '../src/access.ts'
 import { canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, gitAccess, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
 
@@ -30,7 +30,7 @@ const repoOn = (branch: string): string => {
 }
 const brief = (worktree: string, branch: string) => ({ kind: 'existing' as const, worktree, branch })
 
-test('the agent can write the common git directory only inside a writable root and outside its .git', () => {
+test('the agent can write the common git directory only inside a writable root or a temporary folder, and outside a root\'s .git', () => {
   const parent = temp()
   const repo = join(parent, 'repo')
   const git = join(repo, '.git')
@@ -38,7 +38,7 @@ test('the agent can write the common git directory only inside a writable root a
   const other = temp()
   const alias = join(other, 'alias')
   symlinkSync(parent, alias)
-  const sandbox = { type: 'workspaceWrite' as const, writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  const sandbox = { type: 'workspaceWrite' as const, writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
   const blocked = { kind: 'blocked', git }
   const writable = { kind: 'writable', git }
   assert.deepEqual(gitAccess(repo, sandbox, git), blocked)
@@ -50,8 +50,90 @@ test('the agent can write the common git directory only inside a writable root a
   assert.deepEqual(gitAccess(other, { ...sandbox, writableRoots: [repo] }, git), blocked)
   assert.deepEqual(gitAccess(alias, sandbox, git), writable)
   assert.deepEqual(gitAccess(repo, sandbox, join(alias, 'repo', '.git')), blocked)
+  // This repository lies in $TMPDIR. Codex keeps the .git of the thread's own folder locked there too.
+  assert.deepEqual(gitAccess(other, { ...sandbox, excludeTmpdirEnvVar: false }, git), writable)
+  assert.deepEqual(gitAccess(repo, { ...sandbox, excludeTmpdirEnvVar: false }, git), blocked)
+  const inSlashTmp = realpathSync(mkdtempSync('/tmp/claude-errands-job-'))
+  try {
+    assert.deepEqual(gitAccess(other, { ...sandbox, excludeSlashTmp: false }, inSlashTmp), { kind: 'writable', git: inSlashTmp })
+    assert.deepEqual(gitAccess(other, sandbox, inSlashTmp), { kind: 'blocked', git: inSlashTmp })
+  } finally { rmSync(inSlashTmp, { recursive: true }) }
   assert.deepEqual(gitAccess(repo, undefined, git), { kind: 'unknown', git })
   assert.deepEqual(gitAccess(parent, { type: 'externalSandbox', networkAccess: 'enabled' }, git), { kind: 'unknown', git })
+})
+
+test('withCommitGrant runs for an open job with a grant and refuses every other one with the reason', () => {
+  const root = temp()
+  const [repo, worktree] = [join(root, 'repo'), join(root, 'tree')]
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=alice', '-c', 'user.email=alice@example.com', '-C', root, ...args])
+  git('init', '-q', '-b', 'main', repo)
+  git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'initial')
+  git('-C', repo, 'worktree', 'add', '-q', '-b', 'job', worktree)
+  const gitDir = join(repo, '.git', 'worktrees', 'tree')
+  const leadsTo = (path: string) => writeFileSync(join(gitDir, 'gitdir'), `${path}\n`)
+  const commitGrant = { gitDir, commonDir: dirname(dirname(gitDir)), branch: 'main' }
+  const granted = (overrides: Partial<WrittenJob> = {}) => saveJob(job({ worktree, commitGrant, ...overrides }))
+  const attempt = () => withCommitGrant('relay-1', (current, grant) => [current.id, grant])
+  const refused = (reason: string) => assert.deepEqual(attempt(), { kind: 'refused', reason })
+  const instead = 'leave your changes uncommitted and list the files and changes for each requested commit in your final answer'
+
+  // Codex can start the turn before send has recorded the delivery.
+  for (const delivery of ['sent', 'sending', 'unknown'] as const) {
+    leadsTo(join(worktree, '.git'))
+    granted({ delivery })
+    assert.deepEqual(attempt(), { kind: 'ran', result: ['relay-1', commitGrant] })
+  }
+  leadsTo(relative(gitDir, join(worktree, '.git')))
+  assert.deepEqual(attempt(), { kind: 'ran', result: ['relay-1', commitGrant] })
+  assert.throws(() => withCommitGrant('relay-1', () => { throw new Error('git failed') }), { message: 'git failed' })
+
+  // The registration still leads back to the worktree, and its commits would go to another repository.
+  const other = join(root, 'other')
+  git('init', '-q', other)
+  const shared = readFileSync(join(gitDir, 'commondir'))
+  writeFileSync(join(gitDir, 'commondir'), `${join(other, '.git')}\n`)
+  refused(`the git directory ${gitDir} no longer belongs to the worktree ${worktree}; ${instead}`)
+  writeFileSync(join(gitDir, 'commondir'), shared)
+  assert.equal(attempt().kind, 'ran')
+
+  leadsTo(join(temp(), '.git'))
+  refused(`the git directory ${gitDir} no longer belongs to the worktree ${worktree}; ${instead}`)
+  rmSync(gitDir, { recursive: true })
+  refused(`the git directory ${gitDir} no longer belongs to the worktree ${worktree}; ${instead}`)
+
+  // The main worktree's git directory belongs to it by its place, until something else stands there.
+  const main = { ...commitGrant, gitDir: join(repo, '.git') }
+  granted({ worktree: repo, commitGrant: main })
+  assert.deepEqual(attempt(), { kind: 'ran', result: ['relay-1', main] })
+  closeCommits('relay-1')
+  refused(`the commits of job relay-1 are closed, because Claude is reading its changes; ${instead}`)
+  const { commitsClosedAt } = loadSentJob('relay-1')
+  closeCommits('relay-1')
+  assert.equal(loadSentJob('relay-1').commitsClosedAt, commitsClosedAt)
+  const outcome = { kind: 'abandoned', finalMessage: null, error: null, changes: null, capturedAt: '2026-10-01T00:00:00.000Z' } as const
+  settleJob('relay-1', outcome, 'unknown')
+  refused(`job relay-1 has already ended abandoned; ${instead}`)
+  granted({ worktree: repo, commitGrant: main })
+  rmSync(join(repo, '.git'), { recursive: true })
+  writeFileSync(join(repo, '.git'), 'gitdir: /elsewhere\n')
+  refused(`the git directory ${main.gitDir} no longer belongs to the worktree ${repo}; ${instead}`)
+
+  saveJob(job())
+  refused('job relay-1 was sent without a grant to commit with this tool; follow what its message says about commits')
+  closeCommits('relay-1')
+  assert.deepEqual(loadJob('relay-1'), job())
+  granted({ delivery: 'refused', outcome })
+  refused('job relay-1 never reached an agent (its delivery is refused), so there is nothing of it to commit')
+  saveQueuedJob({
+    id: 'relay-1', transport: 'codex', target: 'thread-a', briefPath: '/briefs/a.md', briefCopy: '/state/relay-1.brief.md', sessionId: 'test-session',
+    delivery: 'queued', after: 'relay-0', queuedAt: '2026-10-01T00:00:00.000Z', claudePid: 1, access: { kind: 'unknown', reason: 'No mode.' }, outcome: null,
+  })
+  refused('job relay-1 never reached an agent (its delivery is queued), so there is nothing of it to commit')
+  saveTalk({
+    kind: 'talk', purpose: { kind: 'proposal', repo: worktree }, id: 'relay-1', transport: 'codex', target: 'thread-a', sessionId: null, message: 'Propose a split.',
+    briefPath: '/task', briefCopy: '/copy', sentAt: '2026-10-01T00:00:00.000Z', delivery: 'sent', outcome: null, settings: { kind: 'unchanged', reason: 'Before send.' },
+  })
+  refused('job relay-1 is a talk, which changes no file, so there is nothing of it to commit')
 })
 
 test('talks never claim a workspace or enter the build queue and settle once', () => {

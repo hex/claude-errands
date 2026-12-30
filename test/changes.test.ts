@@ -64,6 +64,15 @@ test('a file modified before the job and changed again is outside the allow-list
   const report = reportChanges(repo.dir, baseline, ['src/**'])
   assert.deepEqual([report.outsideAllowList, report.modifiedBefore], [['other.txt'], []])
 })
+test('a file modified before the job whose executable bit alone changed since counts as changed', () => {
+  const repo = scratch()
+  repo.write('other.txt', 'two\n')
+  const baseline = captureBaseline(repo.dir)
+  assert.equal(reportChanges(repo.dir, baseline, ['src/**']).uncommittedSinceSend, false)
+  chmodSync(join(repo.dir, 'other.txt'), 0o755)
+  const report = reportChanges(repo.dir, baseline, ['src/**'])
+  assert.deepEqual([report.outsideAllowList, report.modifiedBefore, report.uncommittedSinceSend], [['other.txt'], [], true])
+})
 test('a file modified before the job and restored since is outside the allow-list', () => {
   const repo = scratch()
   repo.write('other.txt', 'two\n')

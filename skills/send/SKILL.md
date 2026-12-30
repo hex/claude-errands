@@ -23,7 +23,7 @@ Whatever the outcome, tell the user first if `Outside allow-list` lists any path
 
 When `wait` says `These git settings and hooks of <folder> changed after the job was sent`, with one folder or two, run no git command in that repository or its worktrees, not even `git status`: git can run a program one of them names. Show the user the names first. To look at them yourself, read the repository's `config` file and the files in its `hooks` folder without git. Go on once the user has approved the changes or undone them.
 
-When `wait` says `The agent could not commit because its sandbox cannot write <dir>`, check the final answer against the diff. For finished work, commit each listed change set yourself in the job's worktree before merging. Stage only the listed changes and include the footer `Claude-Errands-Job: <job id>` in each commit.
+When `wait` says `The agent could not commit because its sandbox cannot write <dir>` or `Some changes are not committed`, check the final answer against the diff. When it says that a commit is `unknown`, or that git could not move the branch, look at the branch and the index first (`git log -3` and `git status` in the worktree): the commit can be there already, or the call can have left its files staged. For finished work, commit each listed change set that is not on the branch yourself in the job's worktree before merging. Stage only the listed changes and include the footer `Claude-Errands-Job: <job id>` in each commit.
 
 Do not edit a job's worktree while the job is open. claude-errands reports every change there as the agent's.
 

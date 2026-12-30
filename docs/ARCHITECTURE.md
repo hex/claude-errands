@@ -39,14 +39,15 @@ Codex 0.159.2, managed daemon, read-only probes on 2026-10-01:
 
 ## Architecture
 
-One repository, one plugin for Claude Code and for Codex. A command-line program does the work. Two skills teach Claude to use it, and Codex gets its own skill and an MCP server with one tool.
+One repository, one plugin for Claude Code and for Codex. A command-line program does the work. Two skills teach Claude to use it, and Codex gets two skills of its own and an MCP server with two tools.
 
 ```
 claude-errands/
   .claude-plugin/plugin.json what Claude Code loads
   .codex-plugin/plugin.json  what Codex loads: codex/mcp.json and codex/skills/
-  codex/server.ts            the MCP server with the message_claude tool
+  codex/server.ts            the MCP server with the message_claude and commit_changes tools
   codex/skills/message-claude/SKILL.md  when the agent messages Claude, and what a message from Claude means
+  codex/skills/commit-changes/SKILL.md  when the agent commits through the tool, and what to do after each answer
   skills/brief/SKILL.md      how to write a brief, with the template
   skills/send/SKILL.md       how to send, wait, act on each outcome, hold a talk, review commits and hand a part over
   src/cli.ts                 argument parsing, subcommands: send, wait, tell, targets, nearby, abandon, drain, setup-pi
@@ -64,7 +65,8 @@ claude-errands/
   src/outcome.ts             turn state plus git facts to an Outcome
   src/changes.ts             files changed since the job's base commit, checked against the allow-list
   src/git.ts                 runs every git command, with the programs a repository can name turned off
-  src/git-setup.ts           the git settings and hooks of a job's repository at the send, and what changed since
+  src/git-setup.ts           the git settings and hooks of a job's repository at the send, what changed since, and what git commit would run
+  src/commits.ts             commits the named files for a job's agent, without reading the worktree through git
   test/e2e.ts                end-to-end run against a real daemon
   test/agents.e2e.ts         end-to-end run against the real pi and omp TUIs
   README.md
@@ -396,6 +398,15 @@ Globs are matched with Node's `path.matchesGlob` against paths relative to the w
 - `git.ts` keeps these programs from running, for each command: the file system monitor, hooks, the signature checker of `log.showSignature`, filter drivers, and the transports that fetch a missing object. A hook can be a file, which `core.hooksPath` stops, or since git 2.54 a setting (`hook.<name>.command`), which only `hook.<name>.enabled` stops. The person's own filter drivers are off too, because a driver can run what the repository's settings name. Measured with git-lfs 3.8.1 (`lfs.extension.<name>.clean`) and with a driver that calls `git <name>`, for which the repository can define an alias. Without its driver, git compares a Git LFS file with its pointer and finds it changed: 200 of 200 files in a fresh worktree. For that reason `changes.ts` compares such a file with its pointer itself. `git status` leaves out uncommitted changes inside submodules, because it would run git with the submodule's settings to find them. This needs no comparison with an earlier state, so it holds for an abandoned job too. Git before 2.31 ignores the settings that turn off filter drivers and hooks, so `git.ts` refuses it, and it runs no command in a repository whose settings git cannot list. `test/planted-programs.test.ts` springs each trap with plain git before it checks claude-errands. A new git command in `src/` needs a look at which programs git runs for it.
 - `git-setup.ts` records at the send where the worktree leads git, and a hash of each repository setting and hook, never a value: a setting can hold a credential. A hook that cannot be read as a file is recorded as such, so an agent cannot stop `wait` with one. A created worktree is compared with the record of its repository, because it can have settings and a relative `core.hooksPath` folder of its own. claude-errands cannot make Claude's own git commands safe, so `wait` names what changed. A worktree that leads git elsewhere gets no change report, since its commits and index would be those of another directory. A process the agent left running can still change the settings after the check.
 
+**Commits for the agent.** Added 2026-12-30. Codex keeps the `.git` of the thread's own folder read-only, so an agent there cannot run `git commit`. Opening the directory to the agent would let it change hooks and settings. Instead `commit_changes` in `codex/server.ts` takes a message and exact paths, and `commits.ts` makes the commit outside the sandbox. `docs/REFERENCE.md` has the tool's answers and what it refuses.
+
+- **The grant.** `send` writes `commitGrant` into the job record: the git directory, the common git directory and the branch. `commitGrantFor` gives one only when the sandbox can write neither directory and the git directory is the worktree's own `.git` or a registration directly in `<common directory>/worktrees` whose `gitdir` file points back at the worktree. The sandbox check alone does not prove that the agent did not make the directory: a workspace-write agent can write `/tmp` and `$TMPDIR`, and a copy of a registration there, with its `commondir` at the real `.git`, passed it. `withCommitGrant` checks the directory again before each commit.
+- **The worktree is data.** Every git command names the granted git directory, and its work tree is that directory or a private folder in it. Git then reads neither the worktree's `.git` file nor its `.gitattributes`. `commits.ts` opens each file itself with `O_NOFOLLOW_ANY`, which fails on a symbolic link anywhere in the path, and writes a copy into that private folder. `git --attr-source=<parent> update-index --add` takes the copies into a private index that starts from the parent commit, so line endings and file modes come out as with `git add`. `git hash-object` instead turned files whose committed version has CRLF into LF (measured with git 2.54.0). Folder and index lie inside the git directory because the agent cannot write there. In `$TMPDIR` an agent could swap the folder for a link and have the tool overwrite a file named `index` elsewhere (measured). `git commit-tree` then makes the commit. It runs no hook and no signing program, so the tool refuses a repository where `git commit` would run one.
+- **Index first, branch last.** `git read-tree -i -m <parent> <new>` brings the worktree's index to the new commit in one step under git's index lock. It keeps what the person staged in other paths and refuses when they staged another version of a requested path. Then `git update-ref --no-deref <branch> <new> <parent>` moves the branch only from the parent. A process that dies between the two leaves the files staged and no commit, and a call with the same paths commits them while the job can still commit. With the branch first, a crash there showed each committed file as both staged back and changed (measured with git 2.54.0).
+- **No commit after the report.** `wait` writes `commitsClosedAt` under the job's lock before it reads the changes, and a commit runs under the same lock. The report then holds each commit, and the tool refuses a later call. Reading the report under that lock instead would be less code, but one report took 27.7 seconds and other commands wait 5 seconds for the lock.
+
+Two limits stay. claude-errands cannot read the Codex daemon's `$TMPDIR`, so its own and `/var/folders` stand in for it. And it trusts a repository that an earlier session could write, as the person's own git does.
+
 While waiting, a change to `waitingOnApproval` is printed once as a line so it shows in the background task's output; the wait continues. When the turn is still waiting on 5 polls in a row, about two minutes at the default 30-second interval, `wait` exits 3 with a message naming the job and the thread, because a line in a background task's output reaches nobody until the task ends. The job stays open and `wait` can be run again.
 
 `wait` exits 0 whenever it prints an outcome, whichever one, and when it stops on a message. It exits 3 for the approval stop, 4 for a pi or omp brief that has not appeared in its session (see "pi and omp sessions"), and 1 when claude-errands itself fails: daemon gone, job record missing, lost job. With `--timeout <minutes>` (default 110, under the two-hour limit of a background Bash task) it prints `still running` and exits 0; Claude runs `wait` again.
@@ -406,7 +417,8 @@ claude-errands reports. It never reverts, resets, or amends the agent's work.
 
 - **brief**: the template above, the rules that worked (one commit per finding, quote the failing test line before the fix, "where a finding and the spec disagree, follow the spec and say so", final message lists commit ids and what did not fit), and the instruction to keep Claude's and the agent's allow-lists disjoint.
 - **send** runs `send` and starts `wait` as a background Bash task. Claude builds and checks its part while the agent works. Claude reports any `Outside allow-list` entry first. For `completed`, Claude reads the final answer. For finished work, Claude checks the commits, the change report and how the parts fit before merging. For a question, Claude sends a follow-up brief if the spec gives the answer. Otherwise Claude asks the person. For a refusal, Claude quotes the reason verbatim. With no final answer, Claude checks the commits and change report and tells the person what it found. The skill also covers messages during a job: reading and answering the agent's, and telling the agent when Claude's part changes what it relies on. It says when Claude may share a task in a talk, how each side reviews the other's exact commits before a merge, and what makes a handoff count.
-- **message-claude** is the only skill Codex loads. It says when to call `message_claude`, what its results mean, what a message from Claude can and cannot ask for, how to answer a talk, and when a handoff counts.
+- **message-claude**, which only Codex loads, says when to call `message_claude`, what its results mean, what a message from Claude can and cannot ask for, how to answer a talk, and when a handoff counts.
+- **commit-changes**, which only Codex loads, says when to call `commit_changes`, how to list the paths, and what to do after each of its answers.
 
 ### pi and omp sessions
 
@@ -606,7 +618,7 @@ A loaded thread that has no stored message cannot be read: `thread/read` with `i
 
 ### Commit under workspace-write
 
-The workspace sandbox keeps the `.git` directory of the folder Codex runs in read-only, so a commit there is blocked unless Codex is started with `--add-dir <repo>/.git`. The `.git` of a repository nested below that folder is writable (measured on 0.163.0 on 2026-10-19 with `codex exec -s workspace-write`).
+The workspace sandbox keeps the `.git` directory of the folder Codex runs in read-only, so `git commit` there fails unless Codex is started with `--add-dir <repo>/.git`, and the agent commits with `commit_changes` instead. The `.git` of a repository nested below that folder is writable (measured on 0.163.0 on 2026-10-19 with `codex exec -s workspace-write`).
 
 ### Pending approval
 
@@ -632,6 +644,7 @@ Two spikes on isolated daemons, with a thread open in a Codex TUI:
 - `thread/turns/list` with `limit` and `itemsView: "full"` returns the newest turns with their items, also while a turn runs.
 - A plugin manifest at `.codex-plugin/plugin.json` can name its own MCP server and skills. Codex then loads those and not the `skills/` folder at the plugin root.
 - The agent calls the plugin's tool without an approval prompt under `never` and under `on-request`, both with `workspace-write`, the second with approvals going to the person (`npm run talk-e2e`) and to Codex's reviewer. Under `on-request` with `read-only` no prompt came either, in a run whose config named no reviewer, where 0.180.0 grants requests by itself; with approvals going to the person that case is not measured. The tool's annotations set `readOnlyHint`, `destructiveHint` and `openWorldHint` to false.
+- `commit_changes` needs `destructiveHint: false` (measured on 2026-12-30 with `workspace-write`). With `true`, Codex asked before the call under `on-request` with approvals going to the person, and under `never`, which a job from Claude's auto mode gets, it rejected the call: `MCP tool call requires approval, but approval policy is never`. With `false` the call went through under `never`, and under `on-request` with Codex's reviewer. `npm run talk-e2e` covers `on-request` with approvals going to the person.
 - The MCP server runs outside the sandbox and can write the state directory.
 - A `tools/call` request names the thread in `_meta.threadId`, the turn in `_meta["x-codex-turn-metadata"].turn_id` and the call in `_meta.callId`.
 

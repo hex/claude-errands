@@ -68,7 +68,7 @@ For a review, write what the commits must do, where the brief or spec for them i
 
 ## Rules that have worked
 
-- One commit per finding. If the sandbox prevents commits, list one change set per finding instead, naming the files and changes. No push, no deploy.
+- One commit per finding. When you cannot commit, list one change set per finding instead, naming the files and changes. No push, no deploy.
 - Test first: quote the failing test line in the final message before the fix.
 - Where a finding and the spec disagree, follow the spec and say so.
 - Name the paths that are off limits, even though the allow-list implies them.

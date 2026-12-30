@@ -12,8 +12,9 @@ export type Baseline = { baseCommit: string; dirty: Record<string, string>; bran
 // from: the branch the job's branch took commits in from, by rebase or merge; commit: the newest of them, abbreviated;
 // paths: those outside the allow-list that are the same now as at that commit.
 export type BroughtIn = { from: string; commit: string; paths: string[] }
-// broughtIn: present only when it has paths.
-export type ChangeReport = { commits: string[]; outsideAllowList: string[]; modifiedBefore: string[]; uncommitted: boolean; broughtIn?: BroughtIn }
+// broughtIn: present only when it has paths. uncommittedSinceSend: whether a path is uncommitted that was not when the job was sent,
+// or had another content then. Absent from reports stored before it was noted.
+export type ChangeReport = { commits: string[]; outsideAllowList: string[]; modifiedBefore: string[]; uncommitted: boolean; uncommittedSinceSend?: boolean; broughtIn?: BroughtIn }
 
 const nulSeparated = (output: string): string[] => output.split('\0').filter(entry => entry !== '')
 
@@ -79,14 +80,16 @@ const directoryState = (folder: string): string => {
   return `repo:${head.stdout.trim()}`
 }
 
-// Working tree and index together: a path counts as untouched only when neither changed since the baseline. One git
-// run hashes regular files and one lists the index, whatever the number of paths: a session folder can hold
-// thousands of untracked files, and two runs per path took minutes there. hash-object --stdin-paths reads one path per
-// line and unquotes a line that starts with a double quote, so such a path is hashed on its own.
+// Working tree and index together: a path counts as untouched only when neither changed since the baseline. An executable file is
+// marked as such, because its hash does not hold its mode. One git run hashes regular files and one lists the index, whatever
+// the number of paths: a session folder can hold thousands of untracked files, and two runs per path took minutes there.
+// hash-object --stdin-paths reads one path per line and unquotes a line that starts with a double quote, so such a path is
+// hashed on its own.
 const contentHashes = (worktree: string, paths: string[]): [string, string][] => {
   if (paths.length === 0) return []
   const working = new Map<string, string>()
   const listable: string[] = []
+  const executable = new Set<string>()
   // A directory containing a baseline path can itself have been replaced by a link.
   const directories = new Map<string, boolean>([['.', true]])
   const isDirectory = (path: string): boolean => {
@@ -111,8 +114,10 @@ const contentHashes = (worktree: string, paths: string[]): [string, string][] =>
       // The former directory is gone. Git reports the replacement file under its own name.
       continue
     } else if (path.includes('\n') || path.startsWith('"')) {
+      if (stat.mode & 0o100) executable.add(path)
       working.set(path, git(worktree, 'hash-object', '--', path).trim())
     } else {
+      if (stat.mode & 0o100) executable.add(path)
       listable.push(path)
     }
   }
@@ -122,7 +127,7 @@ const contentHashes = (worktree: string, paths: string[]): [string, string][] =>
     hashes.forEach((hash, index) => working.set(listable[index] ?? '', hash))
   }
   const staged = indexEntries(worktree)
-  return paths.map(path => [path, `${working.get(path) ?? 'deleted'} index:${staged.get(path)?.join(',') ?? 'absent'}`])
+  return paths.map(path => [path, `${working.get(path) ?? 'deleted'}${executable.has(path) ? ' executable' : ''} index:${staged.get(path)?.join(',') ?? 'absent'}`])
 }
 
 // A branch whose commits the base already holds can bring nothing in, so it is not recorded. A remote's HEAD is left
@@ -172,16 +177,18 @@ export const reportChanges = (worktree: string, baseline: Baseline, allowedPaths
   const modifiedBefore: string[] = []
   const broughtInPaths: string[] = []
   const reported = candidates.filter(path => !allowedPaths.some(glob => matchesGlob(path, glob)))
-  const hashesNow = new Map(contentHashes(worktree, reported.filter(path => baseline.dirty[path] !== undefined && !committed.has(path))))
+  const compared = new Set([...dirtyNow, ...reported.filter(path => !committed.has(path))])
+  const hashesNow = new Map(contentHashes(worktree, Object.keys(baseline.dirty).filter(path => compared.has(path))))
+  const asAtSend = (path: string): boolean => baseline.dirty[path] !== undefined && hashesNow.get(path) === baseline.dirty[path]
   for (const path of reported) {
     const before = baseline.dirty[path]
-    const untouched = before !== undefined && !committed.has(path) && hashesNow.get(path) === before
+    const untouched = !committed.has(path) && asAtSend(path)
     const broughtIn = changedSinceUpstream !== null && committed.has(path) && !changedSinceUpstream.has(path) && before === undefined && !dirtyNow.has(path)
     ;(untouched ? modifiedBefore : broughtIn ? broughtInPaths : outsideAllowList).push(path)
   }
   const log = git(worktree, 'log', '--format=%h %s', `${baseline.baseCommit}..HEAD`, ...(upstream === undefined ? [] : [`^${upstream.commit}`])).trim()
   return {
-    commits: log === '' ? [] : log.split('\n'), outsideAllowList, modifiedBefore, uncommitted: dirtyNow.size > 0,
+    commits: log === '' ? [] : log.split('\n'), outsideAllowList, modifiedBefore, uncommitted: dirtyNow.size > 0, uncommittedSinceSend: [...dirtyNow].some(path => !asAtSend(path)),
     ...(upstream !== undefined && broughtInPaths.length > 0 ? { broughtIn: { from: upstream.from, commit: git(worktree, 'rev-parse', '--short', upstream.commit).trim(), paths: broughtInPaths } } : {}),
   }
 }

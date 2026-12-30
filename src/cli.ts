@@ -9,10 +9,11 @@ import { parseArgs } from 'node:util'
 import { decideAccess, type DecideAccess } from './access.ts'
 import { agentsTransport, listAgentSessions, type StrayFile } from './agents.ts'
 import { parseBrief } from './brief.ts'
+import type { ChangeReport } from './changes.ts'
 import { codexTransport, restoreSettings, steerJob, talkTransport } from './codex.ts'
 import { NoDaemonError } from './daemon.ts'
 import { commonGitDir } from './git.ts'
-import { claimWorktree, firstStep, gitAccess, isTalk, loadJob, loadRecord, loadSentJob, loadTalk, needsRestore, needsTalkRestore, openJobFor, pendingSettings, pendingTalks, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitRule, recordDelivery, recordedWorkspace, recordSettings, recordUnknownIfSending, removeQueueEntry, requireJobId, resolveWorkspace, saveJob, saveQueuedJob, saveTalk, settleJob, settleQueued, settleTalk, stateDir, storedRecords, threadRefusal, waitsInQueue, worktreeHolds, type Job, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type TalkJob, type TalkOutcome, type WrittenJob } from './job.ts'
+import { claimWorktree, closeCommits, commitGrantFor, firstStep, gitAccess, isTalk, loadJob, loadRecord, loadSentJob, loadTalk, needsRestore, needsTalkRestore, openJobFor, pendingSettings, pendingTalks, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitRule, recordDelivery, recordedWorkspace, recordSettings, recordUnknownIfSending, removeQueueEntry, requireJobId, resolveWorkspace, saveJob, saveQueuedJob, saveTalk, settleJob, settleQueued, settleTalk, stateDir, storedRecords, threadRefusal, waitsInQueue, worktreeHolds, type Job, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type TalkJob, type TalkOutcome, type WrittenJob } from './job.ts'
 import { recordLoaded } from './loaded.ts'
 import { acknowledgeThrough, keepPollCounts, markAnswered, messageNamed, plainText, quoted, shownMessages, takePollCounts, unacknowledged, unansweredBlocked, type Message, type MessageId } from './messages.ts'
 import { ancestorPids, ancestorProcesses, claudeSettingsSources, newestModeRecord, readClaudeAccess, SESSION_ID, type NewestModeRecord } from './mode.ts'
@@ -181,13 +182,16 @@ const deliver = async (job: WrittenJob, workspace: ResolvedWorkspace, cwd: strin
         // Stated in every message: Codex keeps a thread's earlier messages word for word when it compacts, and a no-commit
         // note from an earlier job outlives the brief that set this job's rule.
         const access = gitAccess(cwd, sandbox, workspace.kind === 'create' ? workspace.commonDir : commonGitDir(worktree))
+        const grant = commitGrantFor(job, cwd, sandbox, access)
         const rule = {
-          blocked: `Your sandbox cannot write ${access.git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`,
+          blocked: grant === undefined
+            ? `Your sandbox cannot write ${access.git}. Do not commit. Leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`
+            : `Your sandbox cannot write ${access.git}. If you have claude-errands' commit_changes tool, commit with it as the brief says and do what its answer says. Without it, or for a commit it leaves to Claude, do not commit: leave the changes uncommitted and list the files and changes for each requested commit in your final answer.`,
           writable: `Your sandbox can write ${access.git}: commit as the brief says. A no-commit note from an earlier job in this thread does not apply.`,
           unknown: `If your sandbox can write ${access.git}, commit as the brief says; a no-commit note from an earlier job in this thread does not apply. If it cannot, leave your changes uncommitted and list the files and changes for each requested commit in your final answer.`,
         }[access.kind]
         const message = [...(opening === null ? [] : [opening]), rule, job.message].join('\n\n')
-        recordCommitRule(id, message, access.kind === 'blocked' ? access.git : undefined)
+        recordCommitRule(id, message, access.kind === 'blocked' ? access.git : undefined, grant)
         return message
       },
       beforeWiden: (prior, applied) => recordSettings(id, { kind: 'widened', prior, applied, restoredAt: null }),
@@ -298,6 +302,15 @@ export const settingsReport = (settings: RecordedSettings | TalkJob['settings'])
   return `Settings ${settings.kind} and ${settings.restoredAt === null ? 'not yet restored' : 'restored'}.`
 }
 
+// What Claude has to commit for an agent that cannot write the git directory. A report that does not say whether anything was left
+// uncommitted since the send counts as if something was.
+const leftToCommit = (job: SentJob, changes: ChangeReport): string[] => {
+  if (job.blockedGitDir === undefined || changes.uncommittedSinceSend === false) return []
+  return [job.commitGrant === undefined
+    ? `The agent could not commit because its sandbox cannot write ${job.blockedGitDir}. Commit the changes as listed in the final answer.`
+    : 'Some changes are not committed. The agent can commit them only with commit_changes, which it may not have or which refused them. Commit the changes as listed in the final answer.']
+}
+
 const render = (job: StoredJob | TalkJob, outcome: StoredOutcome): string => [
   `Job: ${job.id}`,
   ...(isTalk(job) ? [purposeLine(job.purpose)] : []),
@@ -319,7 +332,7 @@ const render = (job: StoredJob | TalkJob, outcome: StoredOutcome): string => [
     ...(outcome.changes.broughtIn === undefined ? [] : [listed(`Brought in from ${outcome.changes.broughtIn.from} at ${outcome.changes.broughtIn.commit}, not counted against the allow-list`, outcome.changes.broughtIn.paths)]),
     listed('Modified before this job', outcome.changes.modifiedBefore),
     `Uncommitted changes: ${outcome.changes.uncommitted ? 'yes' : 'no'}`,
-    ...(isTalk(job) || job.delivery === 'queued' || job.blockedGitDir === undefined ? [] : [`The agent could not commit because its sandbox cannot write ${job.blockedGitDir}. Commit the changes as listed in the final answer.`]),
+    ...(isTalk(job) || job.delivery === 'queued' ? [] : leftToCommit(job, outcome.changes)),
   ]),
 ].join('\n')
 
@@ -370,13 +383,15 @@ const reportOutcome = async (job: SentWork, capture: () => StoredOutcome): Promi
 }
 
 // Another waiter, a drain or abandon may have settled the job meanwhile; the stored outcome wins. The agent's open questions are
-// read under the lock a message is stored under, so the outcome names each one stored before it.
+// read under the lock a message is stored under, so the outcome names each one stored before it. Commits for the agent end before
+// the changes are read, so the report holds each one made.
 const storeOutcome = (job: SentWork, state: FinalState): StoredOutcome => {
   const { id } = job
   if (isTalk(job)) {
     const captured = state.kind === 'dropped' ? neverRan(state.reason) : captureTalkOutcome(state)
     settleTalk(id, () => withUnanswered(captured, unansweredBlocked(id)), 'sent')
   } else {
+    closeCommits(id)
     const captured = state.kind === 'dropped' ? neverRan(state.reason) : captureOutcome(job, state)
     settleJob(id, () => withUnanswered(captured, unansweredBlocked(id)), 'sent')
   }

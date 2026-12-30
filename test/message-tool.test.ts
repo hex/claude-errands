@@ -1,7 +1,7 @@
 // ABOUTME: Tests the MCP server Codex runs for message_claude as a child process: the protocol it answers, the messages it stores
 // ABOUTME: with the thread, turn and call each came from, and every reason it refuses one.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,7 +26,7 @@ type Reply = { jsonrpc: string; id: number | null; result?: unknown; error?: unk
 // lets a server answer in any order.
 const serverReplies = (state: string, turns: Record<string, TurnJob | string>, lines: (object | string)[]): Reply[] => {
   const input = lines.map(line => `${typeof line === 'string' ? line : JSON.stringify(line)}\n`).join('')
-  const result = spawnSync(process.execPath, [SERVER, JSON.stringify(turns)], { input, env: { ...process.env, XDG_STATE_HOME: state }, encoding: 'utf8', timeout: 20_000 })
+  const result = spawnSync(process.execPath, [SERVER, JSON.stringify(turns)], { input, env: { ...process.env, XDG_STATE_HOME: state, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', timeout: 20_000 })
   assert.equal(result.stderr, '')
   assert.equal(result.status, 0)
   return result.stdout.split('\n').filter(line => line !== '').map(line => JSON.parse(line) as Reply).sort((a, b) => (a.id ?? -1) - (b.id ?? -1))
@@ -53,9 +53,10 @@ test('the server answers initialize, ping and tools/list, answers no notificatio
     { jsonrpc: '2.0', id: 3, error: { code: -32602, message: 'this server has no tool "other_tool"' } },
   ])
   const [tool, ...others] = (tools?.result as { tools: { name: string; inputSchema: unknown; annotations: unknown }[] }).tools
-  assert.deepEqual(others, [])
+  assert.deepEqual(others.map(other => other.name), ['commit_changes'])
   assert.equal(tool?.name, 'message_claude')
-  assert.deepEqual(tool?.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false })
+  // For a destructive tool codex-cli 0.180.0 asked the person under on-request, and rejected the call under never.
+  for (const annotations of [tool, ...others].map(each => each?.annotations)) assert.deepEqual(annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false })
 })
 
 const THREAD_META = { threadId: 'thread-a', callId: 'call-1', 'x-codex-turn-metadata': { turn_id: 'turn-1' } }
@@ -118,4 +119,25 @@ test('a call for a job claude-errands holds no record of is refused, and one who
   writeFileSync(join(state, 'claude-errands', 'messages'), 'a file where the folder goes')
   assert.deepEqual(toolResults(serverReplies(state, ofJob('turn-1'), [toolCall(1, { text: 'Hi.' })])),
     [{ kind: 'unknown', reason: `the message may not be stored: ENOTDIR: not a directory, mkdir '${join(state, 'claude-errands', 'messages', JOB)}'` }])
+})
+
+test('commit_changes returns the same commit for a repeated call in one server', t => {
+  const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'commit-tool-')))
+  t.after(() => rmSync(worktree, { recursive: true, force: true }))
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: worktree, env, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Alice')
+  git('config', 'user.email', 'alice@example.com')
+  git('commit', '-qm', 'initial', '--allow-empty')
+  const parent = git('rev-parse', 'HEAD'), gitDir = join(worktree, '.git')
+  const state = stateWithJob(t, { worktree, allowedPaths: ['note'], branch: 'main', commitGrant: { gitDir, commonDir: gitDir, branch: 'main' } })
+  writeFileSync(join(worktree, 'note'), 'content')
+  const params = { name: 'commit_changes', arguments: { message: 'Save note', paths: ['note'] }, _meta: THREAD_META }
+  const replies = serverReplies(state, ofJob('turn-1'), [1, 2].map(id => ({ jsonrpc: '2.0', id, method: 'tools/call', params })))
+  assert.equal(replies[0]?.error, undefined)
+  const expected = { kind: 'committed', commit: git('rev-parse', 'HEAD'), parent, paths: ['note'] }
+  assert.deepEqual(toolResults(replies), [expected, expected])
+  assert.equal(git('rev-parse', 'HEAD^'), parent)
+  assert.equal(git('show', 'HEAD:note'), 'content')
 })
