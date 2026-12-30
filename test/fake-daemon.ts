@@ -4,19 +4,26 @@ import { appendFileSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { WebSocketServer } from '#ws'
+import type { SandboxPolicy } from '../src/access.ts'
 import type { RawTurn } from '../src/daemon.ts'
 
-// queueAddFails: the call answers an error, with the job left out of the queue ('rejected') or put in it ('accepted', the response was lost).
+// queueAddFails: the call answers an error, with the job left out of the queue ('rejected') or put in it ('accepted'). 'lostReply' disconnects after admission.
 // queueLost: the queue no longer holds what was added.
 // after: the state that holds once thread/read has answered `reads` times since the test last wrote the file.
 export type FakeState = {
   cwd: string; status: { type: string; activeFlags?: string[] }; turns: RawTurn[]
   hold?: string[]
+  longHistory?: boolean
+  steerReply?: 'disconnect' | { code: number; message: string }
   readFails?: boolean
+  workspaceProfileSandbox?: SandboxPolicy
+  ignoreUpdate?: boolean
   loseUpdateReply?: boolean
   updateReply?: { index: number; frame: unknown }
   settings?: unknown; updateFails?: boolean; resumeMissing?: boolean; requestId?: 1 | 2
-  queueAddFails?: 'rejected' | 'accepted'; queueLost?: boolean
+  queueAddFails?: 'rejected' | 'accepted' | 'lostReply'; queueLost?: boolean
+  queueDeleteFails?: boolean
+  onAdd?: 'start' | 'otherTurn'
   after?: { reads: number; state: FakeState }
 }
 type Queued = { id: string; input: unknown; clientUserMessageId: string }
@@ -31,7 +38,19 @@ let updates = 0
 // The settings the last thread/settings/update set, as the thread holds them until the test next writes the state file.
 let updated: unknown
 const applyUpdate = (params: Record<string, unknown>): void => {
-  state()
+  const { settings: launch, workspaceProfileSandbox } = state()
+  if (!('permissions' in params) && !('sandboxPolicy' in params)) {
+    const current = updated ?? launch
+    if (typeof current === 'object' && current !== null) {
+      updated = { ...current, approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer }
+    }
+    return
+  }
+  if (params.permissions === ':workspace' && typeof launch === 'object' && launch !== null && 'sandbox' in launch) {
+    updated = { sandbox: workspaceProfileSandbox ?? launch.sandbox, approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
+      activePermissionProfile: { id: ':workspace', extends: null } }
+    return
+  }
   updated = { sandbox: params.sandboxPolicy, approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, activePermissionProfile: null }
 }
 
@@ -43,8 +62,17 @@ const state = (): FakeState => {
     updated = undefined
   }
   const current = JSON.parse(text) as FakeState
+  const entry = queue[0]
+  if (current.onAdd && entry) {
+    current.status = { type: 'active' }
+    current.turns = [{ id: 'active', status: 'inProgress', error: null, items: [
+      { type: 'userMessage', clientId: current.onAdd === 'start' ? entry.clientUserMessageId : 'person' },
+    ] }]
+  }
   return current.after !== undefined && reads > current.after.reads ? current.after.state : current
 }
+
+const oldTurn = () => ({ id: 'old', startedAt: 1, status: 'completed', error: null, items: [{ type: 'agentMessage', text: 'x'.repeat(100 * 1024 * 1024) }] })
 
 const answer = (method: string, params: Record<string, unknown>): unknown => {
   switch (method) {
@@ -54,18 +82,39 @@ const answer = (method: string, params: Record<string, unknown>): unknown => {
       }
       return updated ?? state().settings
     case 'thread/settings/update':
-      applyUpdate(params)
+      if (!state().ignoreUpdate) applyUpdate(params)
       return {}
     case 'thread/read': {
       state()
       reads += 1
-      const { cwd, status, turns } = state()
-      return { thread: { name: null, cwd, preview: '', status, turns } }
+      const { cwd, status, turns, longHistory } = state()
+      if (params.includeTurns && longHistory) {
+        turns.unshift(oldTurn())
+      }
+      return { thread: { name: null, cwd, preview: '', status, turns: params.includeTurns ? turns : [] } }
+    }
+    case 'thread/turns/list': {
+      const { turns, longHistory } = state()
+      const offset = Number(params.cursor)
+      const end = offset + Number(params.limit)
+      const data = turns.reverse().slice(offset, end).map(turn => ({ startedAt: Math.floor(Date.now() / 1000), ...turn }))
+      if (longHistory && end > turns.length) {
+        data.push(oldTurn())
+      }
+      const total = turns.length + (longHistory ? 1 : 0)
+      return { data, nextCursor: end < total ? String(end) : null }
     }
     case 'thread/queue/add': {
       const entry = { id: `submission-${queue.length}`, input: params.input, clientUserMessageId: String(params.clientUserMessageId) }
       queue.push(entry)
       return { queuedSubmission: entry }
+    }
+    case 'thread/queue/delete': {
+      const index = queue.findIndex(entry => entry.id === params.queuedSubmissionId)
+      const entry = queue[index]
+      if (!entry || state().turns.some(turn => turn.items.some(item => item.clientId === entry.clientUserMessageId))) return { deleted: false }
+      queue.splice(index, 1)
+      return { deleted: true }
     }
     case 'thread/loaded/list':
       return { data: [] }
@@ -97,6 +146,12 @@ new WebSocketServer({ server: http }).on('connection', client => client.on('mess
   if (frame.id !== 2) return
   const call = { method: frame.method, params: frame.params }
   appendFileSync(`${stateFile}.calls`, JSON.stringify(call) + '\n')
+  if (frame.method === 'turn/steer') {
+    if (current.steerReply === 'disconnect') return client.close()
+    if (current.steerReply) return client.send(JSON.stringify({ id: 2, error: current.steerReply }))
+    const active = current.turns.find(turn => turn.status === 'inProgress')
+    return client.send(JSON.stringify({ id: 2, result: { turnId: active?.id } }))
+  }
   if (frame.method === 'thread/read' && current.readFails) {
     return client.send(JSON.stringify({ id: 2, error: { code: -32600, message: 'thread unavailable' } }))
   }
@@ -128,8 +183,12 @@ new WebSocketServer({ server: http }).on('connection', client => client.on('mess
       process.send?.(frame.method)
     })
   }
+  if (frame.method === 'thread/queue/delete' && state().queueDeleteFails) {
+    return client.send(JSON.stringify({ id: 2, error: { code: -32000, message: 'queue delete failed' } }))
+  }
   const fails = frame.method === 'thread/queue/add' ? state().queueAddFails : undefined
-  if (fails === 'accepted') answer(frame.method, frame.params)
+  if (fails === 'accepted' || fails === 'lostReply') answer(frame.method, frame.params)
+  if (fails === 'lostReply') return client.close()
   if (fails !== undefined) return client.send(JSON.stringify({ id: 2, error: { code: -32000, message: 'queue add failed' } }))
   client.send(JSON.stringify({ id: 2, result: answer(frame.method, frame.params) }))
 }))

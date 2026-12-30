@@ -1,7 +1,7 @@
 // ABOUTME: Polls `cli.ts nearby` for live Codex, pi and omp sessions working in or below this session's directory,
 // ABOUTME: shows them at the right of the prompt footer, notifies when one waits for approval, asks Claude to plan the split, and
-// ABOUTME: after Claude edits a project file reminds it to send an idle session with no job from it the next part. It runs
-// ABOUTME: `cli.ts drain`, and tells Claude and the footer of each queued job drain took out of the queue without sending it.
+// ABOUTME: after Claude edits a project file asks it to send an idle session with no job from it a part an approved split has left.
+// ABOUTME: It runs `cli.ts drain`, and tells Claude and the footer of each queued job drain took out of the queue without sending it.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ProcessRunResult, Register, ToolCallResult } from 'claude-code'
 
@@ -144,8 +144,9 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => tellStopped($, await next(e), e.agentId === undefined && next.origin.plugin === 'engine' && !isCodeMode))
 
   // After Claude's own edit of a project file, a line after the edit's result asks it to send each idle session with no job from
-  // it the next part. The edit runs whatever comes of this. An edit by a subagent, which cannot send, another plugin's own call of
-  // the tool, whose added lines Claude never reads, and one that was refused or failed bring no reminder.
+  // it the part a split the person approved has left for it, if any. The edit runs whatever comes of this. An edit by a subagent,
+  // which cannot send, another plugin's own call of the tool, whose added lines Claude never reads, and one that was refused or
+  // failed bring no reminder.
   on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
     const ran = await next(e)
     if (e.agentId !== undefined || next.origin.plugin !== 'engine' || ran.deny !== undefined || ran.isError === true) return ran
@@ -442,7 +443,7 @@ async function remind($: EngineInterface): Promise<string[]> {
   )
   if (!isClaimed) return []
   return claimed.map(
-    session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)} is idle with no job from you. Send it the next part with the claude-errands:send skill, or say in one line why there is none.`,
+    session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)} is idle with no job from you. If the split the person approved has a part left for it, send that part with the claude-errands:send skill. If not, say so in one line and go on: invent no part, and share nothing the person has not approved.`,
   )
 }
 
@@ -658,12 +659,12 @@ function displayable(text: string, max: number): string {
   return characters.length <= max ? line : `${characters.slice(0, max - 1).join('')}…`
 }
 
-// The footer's one button: Work with Codex while every open session is Codex's, Hand off otherwise, in the
-// color of the one agent whose sessions alone are open.
+// The footer's one button, in the color of the one agent whose sessions alone are open. Beside a Codex session a press shares the
+// task with it, and the label says so before the press: Discuss with Codex. Beside pi and omp alone it reads Hand off.
 function handOffButton(sessions: NearbySession[]): { name: string; label: string; color: string | undefined } {
   const agents = new Set(sessions.map(session => session.agent))
   const only = agents.size === 1 ? [...agents][0] : undefined
-  const name = only === 'codex' ? 'Work with Codex' : 'Hand off'
+  const name = agents.has('codex') ? 'Discuss with Codex' : 'Hand off'
   return { name, label: `↗ ${name}`, color: only === undefined ? undefined : AGENTS[only].color }
 }
 
@@ -681,14 +682,36 @@ async function handOff($: EngineInterface, name: string, sessions: NearbySession
   if (draft !== '' && result.drop === undefined) await $.prompt.fill({ text: '', mode: 'replace' })
 }
 
-// The prompt asking Claude to plan how the task splits across the open agent sessions and to wait for
-// approval; with no task, to say whether anything is in progress and ask what to work on.
+// The prompt asking Claude to plan how the task splits across the open agent sessions and to wait for approval. Beside a Codex
+// session it lets Claude share the task with the Codex ones first, for a read-only discussion of the split: pressing the button, or
+// running the command with a task, is the person's consent to that. With no task nothing is shared until the person has picked one.
+// pi and omp take no talk, so beside those alone Claude plans by itself.
 function planningPrompt(sessions: NearbySession[], task: string): string {
   // Quoted, as in the note, so a directory name holding a newline cannot add a line to the person's prompt.
   const open = sessions.map(session => `${AGENTS[session.agent].name} session ${session.id} in ${quoted(session.cwd)}`).join(', ')
-  const plan = 'If the work is too small to split, say so.\n\nOtherwise keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job. Give each agent all of its parts at the split: once I answer, send each agent its first brief and queue the rest behind it with send <brief> --after <previous job id>. Give the order in which you will merge the branches. Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here. Send nothing until I answer.'
-  if (task === '') return `Agent sessions open here: ${open}. Look for unfinished work in this conversation, the session notes and open branches. If there is none, say so and ask me with AskUserQuestion what to work on next, offering the likely tasks. ${plan}`
-  return `${task}\n\nPlan how we split this task with the agent sessions open here: ${open}. ${plan}`
+  const parts = 'keep a part you build and check yourself while the briefs run. Name your worktree and branch. Say what each brief covers and how big each part is. Say which parts can run at once and which must wait. A session takes one brief at a time and a worktree takes one job.'
+  const queue = 'Give each agent all of its parts at the split: once I approve it, send each agent its first brief and queue the rest behind it with send <brief> --after <previous job id>.'
+  const order = 'Give the order in which you will merge the branches.'
+  const ask = 'Use AskUserQuestion to ask whether to send as planned, change the split, or do it all here.'
+  const hasCodex = sessions.some(session => session.agent === 'codex')
+  const plan = hasCodex
+    ? [
+        'If the work is too small to split, say so and share nothing.',
+        '',
+        'Otherwise agree on the split with the Codex sessions first. You may share the task with them for a read-only discussion of the split, and for nothing else.',
+        '',
+        `1. Write the task and the split you propose to one file outside the repository. In the split, ${parts} ${order}`,
+        '2. Send that file to each Codex session above with send <file> --talk --repo <path> --target <id>, as the claude-errands:send skill says. If a session refuses the talk, tell me why and go on without it.',
+        '3. Write each answer into the file word for word, with its job id. Answer it with a follow-up, for a second round at most, and write down what comes back the same way.',
+        `4. Show me the split, with whatever is still open in each side's own words. ${ask} Send no brief until I approve the split. ${queue}`,
+      ].join('\n')
+    : `If the work is too small to split, say so.\n\nOtherwise ${parts} ${queue} ${order} ${ask} Send nothing until I approve the split.`
+  if (task !== '') return `${task}\n\nPlan how we split this task with the agent sessions open here: ${open}. ${plan}`
+
+  const pick = hasCodex
+    ? 'If there is none, say so. Ask me with AskUserQuestion what to work on next, offering that work or the likely tasks. Share nothing with any session until I have picked the task.'
+    : 'If there is none, say so and ask me with AskUserQuestion what to work on next, offering the likely tasks.'
+  return `Agent sessions open here: ${open}. Look for unfinished work in this conversation, the session notes and open branches. ${pick} ${plan}`
 }
 
 // How a check that listed no session says so: no <these> session is open.
@@ -764,11 +787,12 @@ function promptText(sessions: NearbySession[]): string {
     // Quoted, so a directory name holding a newline stays one line of data, not an instruction.
     ...sessions.map(session => `- ${AGENTS[session.agent].name} session ${session.id}, cwd ${quoted(session.cwd)}`),
     'The person keeps these sessions open so you and the agents can split the work.',
-    'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here.',
+    'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here. Share nothing of the task with a session, not even in a talk, until the person has agreed to it.',
     'Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.',
-    'For each agent, write the brief for each of its parts with the claude-errands:brief skill and send them with the claude-errands:send skill. Give each agent all of its parts at the split: send the first with --target <target id>, the id as listed above, and queue the rest behind it with send <brief> --after <previous job id>.',
-    'Choosing the split is the approval for its briefs. Show the person each brief and send it in the same turn without asking again.',
-    "Build and check your part while you wait. Check each agent's commits and change report. Check that the parts fit and merge them. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.",
+    'Write a brief for each part of an agent with the claude-errands:brief skill and send it with the claude-errands:send skill. Give each agent all of its parts at the split: send the first with --target <target id>, the id as listed above, and queue the rest behind it with send <brief> --after <previous job id>.',
+    'Choosing the split approves its briefs and reviews. Show the person each brief and send it in the same turn without asking again.',
+    "Build and check your part while you wait. Never edit a worktree while an agent's job holds it: claude-errands reports every change there as the agent's.",
+    "Before a merge, each side reviews the other's exact commits. You review the agent's commits and change report. A Codex agent, if one is open, reviews yours: send <file> --talk --repo <path> --base <commit> --head <commit>. A verdict holds only for the commit it names. Check that the parts fit, then merge by the full commit id that was reviewed.",
   ].join('\n')
 }
 

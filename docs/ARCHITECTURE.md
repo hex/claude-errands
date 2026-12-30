@@ -11,7 +11,7 @@ Version 1 drives Codex. The design keeps the Codex-specific part behind one smal
 ## Success criteria
 
 1. One command queues a brief to a named live Codex thread and returns a job id.
-2. A second command, run as a background Bash task, ends when the job's turn ends and prints the job's outcome with the agent's final answer verbatim.
+2. A second command, run as a background Bash task, ends when the job's turn ends and prints the job's outcome with the agent's final answer, quoted.
 3. The outcome reports how the turn ended. Claude reads the final answer to tell finished work from a question or a refusal. Claude checks the commits and change report before merging.
 4. Files the agent changed outside the brief's allow-list are listed in the outcome.
 5. A brief missing its allow-list or test command is rejected before anything is queued.
@@ -39,21 +39,27 @@ Codex 0.159.2, managed daemon, read-only probes on 2026-10-01:
 
 ## Architecture
 
-One repository, one plugin. A command-line program does the work; two skills teach Claude to use it.
+One repository, one plugin for Claude Code and for Codex. A command-line program does the work. Two skills teach Claude to use it, and Codex gets its own skill and an MCP server with one tool.
 
 ```
 claude-errands/
-  .claude-plugin/plugin.json
+  .claude-plugin/plugin.json what Claude Code loads
+  .codex-plugin/plugin.json  what Codex loads: codex/mcp.json and codex/skills/
+  codex/server.ts            the MCP server with the message_claude tool
+  codex/skills/message-claude/SKILL.md  when the agent messages Claude, and what a message from Claude means
   skills/brief/SKILL.md      how to write a brief, with the template
-  skills/send/SKILL.md       how to send, wait, and act on each outcome
-  src/cli.ts                 argument parsing, subcommands: send, wait, targets, nearby, abandon, drain, setup-pi
+  skills/send/SKILL.md       how to send, wait, act on each outcome, hold a talk, review commits and hand a part over
+  src/cli.ts                 argument parsing, subcommands: send, wait, tell, targets, nearby, abandon, drain, setup-pi
   src/brief.ts               parse a brief file into a Brief, or reject it
-  src/transport.ts           the Transport interface and TurnState type
+  src/transport.ts           the Transport and TalkTransport interfaces and the TurnState type
   src/codex.ts               Codex implementation of Transport
   src/daemon.ts              client for the Codex daemon socket
   src/agents.ts              pi and omp implementation of Transport, through their extension sockets and agent-jobs/
   pi/claude-errands.ts       extension pi and omp load: answers hello and send on a socket in live/, runs queued jobs
   src/job.ts                 job records, the queue of jobs sent with --after, and the remembered target
+  src/messages.ts            the messages a job's agent sends Claude, and how they are printed
+  src/talk.ts                the types cli.ts and codex/server.ts share with codex.ts for messages
+  src/talk-job.ts            what a talk is about and what its agent reads
   src/queue.ts               what a queued job does next, and the settings it goes out with
   src/outcome.ts             turn state plus git facts to an Outcome
   src/changes.ts             files changed since the job's base commit, checked against the allow-list
@@ -62,7 +68,7 @@ claude-errands/
   README.md
 ```
 
-Dependency direction: `cli` depends on everything; `outcome` depends on `transport` types and `changes`; nothing depends on `cli`. Only `codex.ts` and `daemon.ts` know Codex exists, and only `agents.ts` and the extension know pi and omp exist. `pi/claude-errands.ts` imports nothing from `src/`: pi and omp load it alone, through a symlink, with two different loaders (pi on Node, omp on Bun), so it repeats `stateDir()`'s two-line rule.
+Dependency direction: `cli` depends on everything; `outcome` depends on `transport` types and `changes`; nothing depends on `cli`. Only `codex.ts`, `daemon.ts` and `codex/server.ts` know how Codex talks, and only `agents.ts` and the extension know pi and omp exist. `pi/claude-errands.ts` imports nothing from `src/`: pi and omp load it alone, through a symlink, with two different loaders (pi on Node, omp on Bun), so it repeats `stateDir()`'s two-line rule.
 
 The one runtime dependency is `ws`, already used by the code this is derived from.
 
@@ -89,7 +95,7 @@ type Transport = {
 }
 ```
 
-Two implementations: `codex.ts` and `agents.ts`. `send` picks one from the target: `pi:<session id>` and `omp:<session id>` go to `agents.ts`, a bare thread id to Codex. The job record stores `transport` (`codex`, `pi` or `omp`), and `wait` and `abandon` pick the implementation from it. A `closed` state carries the sentence `wait` prints after "has not started and", since what would still run the job differs per agent. Only `agents.ts` returns `dropped`, a job its session let go before it started, and `notAdmitted`, a brief its session holds and has not shown while reporting nothing going (see "Poll" under "pi and omp sessions"), and `queuedBehindBackgroundJob`, a job queued in an omp session whose run waits on a background job. `abandon` is called after the job's outcome is settled; Codex's does nothing, because the daemon cannot remove a queued submission.
+Two implementations: `codex.ts` and `agents.ts`. `send` picks one from the target: `pi:<session id>` and `omp:<session id>` go to `agents.ts`, a bare thread id to Codex. The job record stores `transport` (`codex`, `pi` or `omp`), and `wait` and `abandon` pick the implementation from it. A `closed` state carries the sentence `wait` prints after "has not started and", since what would still run the job differs per agent. Only `agents.ts` returns `dropped`, a job its session let go before it started, and `notAdmitted`, a brief its session holds and has not shown while reporting nothing going (see "Poll" under "pi and omp sessions"), and `queuedBehindBackgroundJob`, a job queued in an omp session whose run waits on a background job. `abandon` is called after the job's outcome is settled; Codex's does nothing, so an abandoned brief that has not started stays in the thread's queue. A talk has operations of its own (see "Talks").
 
 ### Codex transport
 
@@ -143,7 +149,7 @@ Rejected before sending, each with a message naming the problem:
 
 `Rules` may be empty.
 
-A worktree with uncommitted changes is accepted, because a follow-up brief after a question in the final answer often starts from the agent's unfinished work. For each path that is modified or untracked at send time, the job record stores a content hash (`git hash-object`), or a marker that the path is deleted.
+A worktree with uncommitted changes is accepted, because a follow-up brief after a question in the final answer often starts from the agent's unfinished work. For each path that is modified or untracked at send time, the job record stores the state of the working tree and of the index. For a regular file that is its `git hash-object` hash. For a symlink, broken or not, it is a tagged SHA-256 hash of the link's own text, never of what it points to. For a nested repository or a changed submodule it is the commit that `HEAD` names, read through the repository's own `.git` directory, file or symlink. Separate markers tell a repository with no commit, one that git cannot read, an ordinary directory and a deleted path apart.
 
 ### A worktree Codex creates
 
@@ -226,12 +232,32 @@ Claude handed you this part of the task and is building another part in parallel
 Work only in <worktree>; run every command and git command there.
 ```
 
+A Codex job's message ends with a paragraph on the `message_claude` tool, for an agent that has it: what to send Claude, not to report routine progress, and that a question the agent cannot go on without goes out with `blocked` set to true before it ends its turn.
+
+A talk's message names no worktree and gives no commit rule. This is the one for a proposal, before the same paragraph on the tool:
+
+```
+Claude wants your say before anyone builds. Read <absolute path of the job's copy of the file> in full. This is job <jobId>.
+The repository is <repo>.
+Answer in your final message: what you agree with, what you would change and why, and what you propose in its place.
+This is a discussion, not a build. Your sandbox is read-only until this turn ends. Change no file with any tool and make no commit.
+```
+
+A review's message has these lines in place of the first three:
+
+```
+Claude asks you to review the other side's work before it is merged. Read <absolute path of the job's copy of the file> in full. This is job <jobId>.
+Review exactly the commits <base>..<head> in <repo>, whatever its branches hold by now. Your verdict holds for commit <head> alone.
+Open your final message with your verdict on that commit, then list each finding with its file, line and evidence.
+```
+
 ### Jobs and the remembered target
 
 State lives under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`.
 
 - `jobs/<jobId>.json`, mode 600: job id, transport, target, the exact message the agent is sent, original brief path, worktree, branch, base commit, hashes of paths already modified at send time, the branches ahead of the base commit at send time and the commits they pointed to, allow-list, Claude session id, time sent, delivery state, and the outcome once captured.
 - `jobs/<jobId>.brief.md`: the brief copy the agent reads.
+- `messages/<jobId>/<messageId>.json`: one message from the job's agent, described under "Messages during a job".
 - `targets/<CLAUDE_CODE_SESSION_ID>.json`: the target last given with `--target` in that Claude session.
 
 The record is written with delivery state `sending` before the transport's `send` is called, and becomes `sent` when it returns. A job refused before the queue call is settled with delivery state `refused`.
@@ -243,6 +269,50 @@ A thread found closed (status `notLoaded`) is a refusal, not an unknown delivery
 One job per worktree at a time. `send` refuses when another job record for the same canonical worktree path has no captured outcome, naming that job. Two jobs editing one worktree cannot be told apart by git, so claude-errands does not allow it. Claims of one worktree take turns under a `locks/worktree-<hash>/` directory lock, so of two or more sends that find the holder's job settled, one takes the worktree and the rest find it held. `abandon <jobId>` marks a job's outcome as abandoned so the worktree can be used again; it does not stop the agent.
 
 Job ids are `errand-<uuid>`.
+
+### Messages during a job
+
+Added 2026-12-29. Claude and a Codex agent can each send the other a message while a job runs, without a brief. pi and omp jobs have none.
+
+**The agent's tool.** A tool call replaces marker lines in the agent's text: it says which words are for Claude, and Codex puts the thread, the turn and the call id in the call's `_meta`, where the agent does not write them. `codex/server.ts` maps the turn to a job with `jobOfTurn` in `codex.ts`, checks that the job went to the calling thread, and stores the message. The job comes from the turn, not from the newest open job of the thread, because the person can type in the same thread between two jobs. The server is written against JSON-RPC lines directly, with no MCP library. It splits its input at `\n` alone: `node:readline` also splits at U+2028 and U+2029, which JSON may hold inside a string.
+
+**The store.** One file per message, under the job's folder. `storeMessage` numbers and writes a message under the job's record lock, the lock `settleJob` takes, so a message is stored either before the outcome or not at all, and two calls at once get two numbers. The call id makes a repeated call give back the message its first run stored. `requireJobId` checks the job id before it becomes a path, and a message id that Claude types only selects among the stored messages.
+
+**Waking Claude.** `wait` runs as a background command, and its end is what wakes Claude. For that reason it ends on a message, and Claude starts it again. Printing a message does not prove that Claude read it, since someone can stop the command after it printed. The message comes back until `--seen` acknowledges it. A `wait` that ends on a message writes its poll counts and the time of its last poll to `polls.json`, and the next one goes on from them. Each `wait` polls before it looks for messages when its poll is due, so messages cannot keep the approval stop from being reached. Each look for messages also reads the job record, so `wait` reports an outcome that `abandon`, a drain or another `wait` stored within a second, not `still running`.
+
+**Untrusted text.** The agent's text can quote a web page or a file. `shownMessages` prints every line of it after `> `, without escape sequences, control characters, text direction controls or tag characters, cuts it at 4,000 characters, and says that it is the agent's and approves nothing. The other way, each message of `tell` opens by saying that it is from Claude and not from the person, and `quoted` prints Claude's text in the same form, uncut: a follow-up job's message has lines of claude-errands before and after it.
+
+**`tell`.** `steerJob` in `codex.ts` adds the message to the running turn and reports one of six results. Only `sent` marks messages as answered, and only those `--answers` names: Claude also tells the agent things that answer nothing, and a question cleared by accident would let the queued job go out. `tell` prints that the message went out before it records the answers, so a failed write does not read as a failed send. `unknown` is never sent again. A turn that has ended is not followed up by itself: `--follow-up` makes a new job through `send`'s own steps, under the old job's brief.
+
+**`blocked`.** A turn that completes on a question looks finished, and the job queued behind it would go out. When a message marked as blocked has no answer, `storeOutcome` records `blocked` in place of `completed`, with the ids of those messages. It reads them under the job's record lock, after the change report, so it misses none stored meanwhile. Then `nextStep` cancels the queued job as it does for any end but `completed`.
+
+### Talks
+
+Added 2026-12-29. A talk is a read-only discussion with a Codex thread: about a proposal, or a review of exact commits. `send <file> --talk --repo <path>` sends one, and `docs/REFERENCE.md` has the command, its refusals and its report.
+
+**A record of its own kind.** A build's record always has a worktree, a branch, a baseline and an allow-list, and a talk has none of them. A talk is a `TalkJob` with `kind: 'talk'`, and `isTalk` separates the two. `loadJob` and `storedJobs` give builds only, so the worktree claim, the change report and the queue never meet a talk, and `send --after <talk>` fails there. `captureTalkOutcome` stores no change report. `wait`, `tell` and `abandon` load either kind and keep one path for messages and `blocked`.
+
+**The purpose.** `resolvePurpose` in `talk-job.ts` turns `--repo` into the root of its working tree and `--base` and `--head` into full commit ids, and checks that the base is an ancestor of the head. A follow-up copies the ended talk's purpose, so it cannot move to other commits.
+
+**The order of the settings.** `talkTransport` in `codex.ts` has two operations, `sendTalk` and `restoreTalk`, both under the thread's settings lock. `sendTalk` works in this order:
+
+1. Journal. `narrowThread` settles what an earlier job or talk left, checks that the thread is idle with an empty queue, reads its settings, and writes them and the read-only ones into the record, marked `beforeQueue`.
+2. Narrow, then read back. It sets `readOnly` without network and approval policy `never`, reads the settings, and refuses the talk when they differ. It changes nothing on a thread that has them already and runs under no permission profile.
+3. Queue. `beginTalkDelivery` clears `beforeQueue` only while the talk is still open, in the lock `abandon` takes, and `thread/queue/add` follows.
+4. See the turn start. It looks at the queue and the turns every 100 ms, for up to 5 seconds. When the thread is active and the talk is still queued, another turn was first. Then, and when the 5 seconds are over, it deletes the talk's submission, restores and refuses. When Codex does not confirm the deletion, the queue may still hold the copy, and the talk stays open with an unknown delivery.
+5. Restore, then read back. `restoreThread` puts back only the values the talk set, and a named permission profile goes back by its id. The sandbox and the profile count as one value, because setting one changes the other. When the person has picked a profile meanwhile, only the approval settings go back, in an update that names neither the sandbox nor the profile. When the read-back differs, the record keeps the settings it set and the ones it read as `mismatch`, and the next attempt retries only what still reads the same.
+
+The thread must be idle with an empty queue because settings belong to the thread: the read-only ones would apply to any other turn that starts.
+
+**What makes a restore safe.** A talk that is still queued when its thread gets writable settings back would run writable. After step 3 `recoverTalk` restores only on proof: the talk has a turn, or `thread/queue/delete` answered `deleted: true`. `deleted: false` can mean that the turn started, so it reads the queue again and then looks for the turn. Before step 3 the `beforeQueue` mark is the proof. `wait`, `targets` and the next `send` delete a submission they find queued and settle the talk as `refused`. When they find neither a submission nor a turn, they leave the restore pending. `abandon` takes that for proof too, reading the queue before the turns, so that it does not miss a copy on its way from one to the other. A restore that fails stays in the record as `pending` with its reason. A second `abandon` drops it, and prints the settings to set by hand, only when it has the proof and the restore fails again.
+
+**What this does not prove.** Codex has no call that sets the settings and queues the talk at once. When the person changes the settings after the read-back and before the turn starts, the turn runs with theirs. A talk whose queue reply got lost can start in the same way before the next check. The record then says that the settings are back, and nothing shows that the turn could write.
+
+**Why the settings go back so early.** A running turn keeps the sandbox it started with, so the settings can go back at its start (see "Read-only turns" under "Protocol notes"). Held to the end, they would make the person's next turn read-only and stay in place when no `wait` runs. This costs something after a daemon restart. Codex did not continue a turn whose thread had its own settings back, in the 60 seconds the measurement watched, so the talk ends `failed`.
+
+**What read-only covers.** The sandbox stops shell commands and patches. MCP servers run outside it, which is why `message_claude` works during a talk, and why another server's tool could still write. The talk's message asks the agent to change nothing with any tool. Nothing checks that.
+
+**Rules without code.** The person's consent, the two rounds, the verdict that holds for one commit, and the handoff that needs an acceptance are texts: the planning prompt and the note in `hooks/register.tsx`, the `send` skill, and the skill Codex loads. Claude keeps the split, the answers, the verdicts and the handoffs in one file per task. claude-errands neither stores nor checks them.
 
 ### Queued jobs
 
@@ -273,9 +343,9 @@ claude-errands cannot tell whether another session owns a thread. Choosing the t
 
 The footer mod, `hooks/register.tsx`, runs `nearby <project root> --session <Claude session id>` in its watch loop and keeps the last check in the `agentsNearby` state atom. Beside the watch loop, a `tool.call` hook on Edit, Write and NotebookEdit lets the tool run first. It returns the result unchanged unless the model made the call in the main conversation (`next.origin.plugin` is `engine`: a plugin's own `$.tool.call` gets no context to the model), the edit succeeded, and it touched a project file: one under `$.session.root()` with no name below the root that starts with a dot.
 
-`nearby --session` gives each idle session `jobs: {open, last}`, and `null` to a busy one. It reads the job records only when it lists an idle session, once per run. A record counts for a listed session when its target is that session's id and it either waits in the queue under a Claude pid that `drain`'s parent rule matches, or went out with the `--session` id as its `sessionId`. `open` counts the waiting queued records and the sent records with no outcome; `last` is the id of the newest by `sentAt` or `queuedAt`.
+`nearby --session` gives each idle session `jobs: {open, last}`, and `null` to a busy one. It reads the job records only when it lists an idle session, once per run. A record counts for a listed session when its target is that session's id and it either waits in the queue under a Claude pid that `drain`'s parent rule matches, or went out with the `--session` id as its `sessionId`. `open` counts the waiting queued records and the sent records with no outcome; `last` is the id of the newest by `sentAt` or `queuedAt`. Talks count in both, so a session in a discussion draws no reminder.
 
-A second atom, `reminded`, maps each target id to the `jobs.last` of its last reminder. A session is due when open and idle, with `jobs.open` 0, and `reminded` has no key for it or holds another `last`. When the stored check names a due session, the hook runs one fresh check with an 8-second limit. It runs no `drain` after it and does not move the watch loop's next check. It records a fresh check that succeeds through the `record` function the watch loop uses, so notifications and Claude's note follow it as they follow a timed check. It then works out the due sessions again from the recorded state and claims them inside one `update` of `reminded`. Nothing but `/clear` removes an id from `reminded`, so a session that a check left out, or that closed and opened again, is not reminded again at the same `last`. `update` runs its change again on a conflict, so two edits at once claim each session once. A fresh run of `nearby` that fails or runs out of time goes to `$.ui.log` and changes neither atom. The hook records a fresh check in which one agent's check failed like any other. Only the other agent's sessions can then be due, so while that agent's check keeps failing, later edits run no check. `/clear` empties `reminded`.
+A second atom, `reminded`, maps each target id to the `jobs.last` of its last reminder. A session is due when open and idle, with `jobs.open` 0, and `reminded` has no key for it or holds another `last`. When the stored check names a due session, the hook runs one fresh check with an 8-second limit. It runs no `drain` after it and does not move the watch loop's next check. It records a fresh check that succeeds through the `record` function the watch loop uses, so notifications and Claude's note follow it as they follow a timed check. It then works out the due sessions again from the recorded state and claims them inside one `update` of `reminded`. Nothing but `/clear` removes an id from `reminded`, so a session that a check left out, or that closed and opened again, is not reminded again at the same `last`. `update` runs its change again on a conflict, so two edits at once claim each session once. A fresh run of `nearby` that fails or runs out of time goes to `$.ui.log` and changes neither atom. The hook records a fresh check in which one agent's check failed like any other. Only the other agent's sessions can then be due, so while that agent's check keeps failing, later edits run no check. `/clear` empties `reminded`. An ended talk is a new `last`, so a line can come before the person has approved any split. That is why the line asks only for a part that an approved split has left, and asks Claude to invent none and to share nothing the person has not approved.
 
 The mod keeps `agentsNearby` under the shape tag `jobs-from-claude`. Plugin state outlives a reload, and a check stored in an earlier shape, whose idle sessions carry no `jobs`, then reads as no check yet.
 
@@ -296,6 +366,7 @@ The mod adds the jobs of each drain report to the `stoppedJobs` atom in one `upd
 | Outcome | When |
 |---|---|
 | `completed` | turn completed with or without a final answer and any required worktree checks passed |
+| `blocked` | turn completed, its worktree checks passed, and a message its agent marked as blocked has no answer |
 | `failed` | turn status was not `completed` |
 | `no-worktree` | turn completed, and a `create` job's worktree is missing, belongs to another repository, is on another branch, or does not descend from the base commit |
 
@@ -305,29 +376,30 @@ A `lost` state must be seen on three consecutive polls before `wait` exits non-z
 
 A Codex daemon restart, such as `codex app-server daemon restart` or a daemon update, ends the running turn as `interrupted`. Codex then continues the work in a new turn, which holds no user message and names the interrupted turn as its `rootTurnId`. `poll` reports the last turn that names the job's turn, or a turn already followed from it, as its root in place of the job's own turn, so `wait` follows the job to the end of the turn that resumed it, takes the final answer from there, and prints `Resumed after a Codex server restart: yes`. An interrupted turn that nothing has continued is either one the person stopped or one whose continuation has not started yet, so `wait` reports it `failed` only once it has read that way, on every poll, for 5 seconds. A person who resumes an interrupted turn by hand starts a turn that is its own root; `wait` does not follow that one, and reports the job `failed`. The outcome is written once and frees the worktree, so a job reported `failed` while Codex still worked on it would let the next brief into the same worktree.
 
-`wait` prints the final answer verbatim. Claude reads it to tell finished work from a question or a refusal. If the turn has no final answer, Claude checks the commits and change report and tells the person what it found.
+`wait` prints the final answer through `quoted`, as it prints the messages of a job: each line starts with `>`, and escape sequences and other control characters except tabs are left out of the answer. No line of the answer can then pass for a line of the report. The job record keeps the answer as the agent gave it. Claude reads the answer to tell finished work from a question or a refusal. If the turn has no final answer, Claude checks the commits and change report and tells the person what it found.
 
 Every outcome also prints:
 
-- the final answer verbatim, or a line saying the turn had none;
+- the final answer, quoted, or a line saying the turn had none;
 - the commits on the worktree's branch since the base commit, one line each;
 - files changed since the base commit, committed or not, that match no allow-list entry, under the heading `Outside allow-list`;
 - under `Brought in from <branch> at <commit>, not counted against the allow-list`, files outside the allow-list that came with another branch's commits. `send` records each local and remote-tracking branch that holds commits the base commit lacks, with the commit it points to. At capture, the upstream commit is the newest commit on the job's branch since the base that one of those recorded commits already held. It counts only when a recorded branch pointed at that very commit and the commit descends from the base commit. Then everything between the base and it is the other branch's and everything after it is the job's: a path that differs between the upstream commit and `HEAD` is a candidate for `Outside allow-list`, and a path that differs between the base and `HEAD` but is the same at the upstream commit and `HEAD` is listed here, unless it has an uncommitted change or was already modified at send time. Trees are compared, not commits, so an edit the agent makes inside a merge commit, on top of an upstream change, or to delete an upstream file stays under `Outside allow-list`, and the commits list leaves out the commits the upstream commit holds. Nothing counts as brought in, and every changed path is reported as before, when: the branches recorded hold none of the job's commits; the commits reached a branch after the send, since nothing in the commit graph tells a fetch from a push; the job sits on part of a recorded branch and not at the commit it pointed to; or the base commit is no ancestor of the upstream commit, as when the job's rebase rewrote commits made on the branch before the job, or the job merged a branch that forked before the base. In those last cases trees cannot separate the job's changes from the other branch's, and reporting too much is the safe side. A branch the agent creates, moves or pushes onto its own commits brings nothing in. A job record without recorded branches reports every changed path as before;
 - whether the worktree has uncommitted changes;
-- under `Modified before this job`, any path outside the allow-list that was already modified or untracked at send time and whose content hash is unchanged. If the hash differs, or the path was deleted or restored since, it is listed under `Outside allow-list` like any other change.
+- under `Modified before this job`, any path outside the allow-list that was already modified or untracked at send time, whose stored state is unchanged and which the job did not commit. If the state differs, or the path was deleted or restored since, it is listed under `Outside allow-list` like any other change. A link that points elsewhere counts as changed, even at a file with the same content, and an edit of its target alone leaves the link unchanged. For a nested repository only the commit that `HEAD` names counts, so uncommitted changes inside it do not show.
 
 Globs are matched with Node's `path.matchesGlob` against paths relative to the worktree root.
 
 While waiting, a change to `waitingOnApproval` is printed once as a line so it shows in the background task's output; the wait continues. When the turn is still waiting on 5 polls in a row, about two minutes at the default 30-second interval, `wait` exits 3 with a message naming the job and the thread, because a line in a background task's output reaches nobody until the task ends. The job stays open and `wait` can be run again.
 
-`wait` exits 0 whenever it prints an outcome, whichever one. It exits 3 for the approval stop, 4 for a pi or omp brief that has not appeared in its session (see "pi and omp sessions"), and 1 when claude-errands itself fails: daemon gone, job record missing, lost job. With `--timeout <minutes>` (default 110, under the two-hour limit of a background Bash task) it prints `still running` and exits 0; Claude runs `wait` again.
+`wait` exits 0 whenever it prints an outcome, whichever one, and when it stops on a message. It exits 3 for the approval stop, 4 for a pi or omp brief that has not appeared in its session (see "pi and omp sessions"), and 1 when claude-errands itself fails: daemon gone, job record missing, lost job. With `--timeout <minutes>` (default 110, under the two-hour limit of a background Bash task) it prints `still running` and exits 0; Claude runs `wait` again.
 
 claude-errands reports. It never reverts, resets, or amends the agent's work.
 
 ### Skills
 
 - **brief**: the template above, the rules that worked (one commit per finding, quote the failing test line before the fix, "where a finding and the spec disagree, follow the spec and say so", final message lists commit ids and what did not fit), and the instruction to keep Claude's and the agent's allow-lists disjoint.
-- **send** runs `send` and starts `wait` as a background Bash task. Claude builds and checks its part while the agent works. Claude reports any `Outside allow-list` entry first. For `completed`, Claude reads the final answer. For finished work, Claude checks the commits, the change report and how the parts fit before merging. For a question, Claude sends a follow-up brief if the spec gives the answer. Otherwise Claude asks the person. For a refusal, Claude quotes the reason verbatim. With no final answer, Claude checks the commits and change report and tells the person what it found.
+- **send** runs `send` and starts `wait` as a background Bash task. Claude builds and checks its part while the agent works. Claude reports any `Outside allow-list` entry first. For `completed`, Claude reads the final answer. For finished work, Claude checks the commits, the change report and how the parts fit before merging. For a question, Claude sends a follow-up brief if the spec gives the answer. Otherwise Claude asks the person. For a refusal, Claude quotes the reason verbatim. With no final answer, Claude checks the commits and change report and tells the person what it found. The skill also covers messages during a job: reading and answering the agent's, and telling the agent when Claude's part changes what it relies on. It says when Claude may share a task in a talk, how each side reviews the other's exact commits before a merge, and what makes a handoff count.
+- **message-claude** is the only skill Codex loads. It says when to call `message_claude`, what its results mean, what a message from Claude can and cannot ask for, how to answer a talk, and when a handoff counts.
 
 ### pi and omp sessions
 
@@ -381,7 +453,7 @@ A dispatched job holds the queue until its brief appears and its run ends. If th
 **Admission.** The job is `running` only once its exact text arrives as a user `message_start`. That is the one signal both hosts emit for an extension's message (measured 2026-11-10 on pi 1.5.1 and omp 18.18.6 under the pty harness):
 
 - pi: `input` (source `extension`, the exact text), `agent_start`, then the user `message_start`.
-- omp: `agent_start`, then the user `message_start`; no `input` event at all. omp emits `input` only for typed text (`modes/controllers/input-controller.ts:1089`) and rpc prompts (`modes/rpc/rpc-mode.ts:1905`), never from `sendUserMessage`. The approved design asked for `input` with source `extension` followed by `agent_start`; that cannot happen in omp, so the message is the signal and pi's `input` is kept as evidence for the error text only. Alex ruled this on 2026-11-10.
+- omp: `agent_start`, then the user `message_start`; no `input` event at all. omp emits `input` only for typed text (`modes/controllers/input-controller.ts:1089`) and rpc prompts (`modes/rpc/rpc-mode.ts:1905`), never from `sendUserMessage`. The approved design asked for `input` with source `extension` followed by `agent_start`; that cannot happen in omp, so the message is the signal and pi's `input` is kept as evidence for the error text only. This was decided on 2026-11-10.
 
 The job is `merged: false` only when its message is the first user message of a run whose `agent_start` came after dispatch; otherwise it joined a run already going, `merged: true`. Since the queue dispatches only when this extension has seen every run end, a run that began after dispatch is one whose `agent_start` it counted after dispatch.
 
@@ -404,7 +476,7 @@ pi reports its own refusals, such as no credentials, only to its error handler (
 
 When the person aborts a run with a steered brief still queued, omp keeps it and delivers it in a later turn. The abort no longer fails the job, so that delivery admits it. Which run it lands in, and so whether it is `merged`, is not measured.
 
-`wait` reports a merged job as `failed` with the error "the brief joined a run the person started; its final answer may not be the agent's answer to the brief". The person can check and send the brief again. A person who types into the job's own run (an `input` not from an extension, or another user message during the run) sets `userIntervened: true`. It is reported only (`Person typed into the session during the run: yes`) and does not change the outcome; Alex has not ruled on changing it.
+`wait` reports a merged job as `failed` with the error "the brief joined a run the person started; its final answer may not be the agent's answer to the brief". The person can check and send the brief again. A person who types into the job's own run (an `input` not from an extension, or another user message during the run) sets `userIntervened: true`. It is reported only (`Person typed into the session during the run: yes`) and does not change the outcome; whether it should is undecided.
 
 **Outcome.** The job's run is the one its message joined, through its automatic continuations, and it ends as the status says above: `agent_settled` in pi, `agent_end` without `willContinue` in omp. The outcome is the last assistant message of the run: `stop` is `completed`; `error` is `failed` with its `errorMessage`; `aborted` is `failed`, `interrupted`; `length` is `failed`, `output truncated`; any other stop reason is `failed` naming it; no assistant message is `failed`, "the run ended without an assistant message". `finalMessage` is that message's text.
 
@@ -433,7 +505,7 @@ When the person aborts a run with a steered brief still queued, omp keeps it and
 
 **Listing.** `agents.ts` reads `live/`, and for each `<pi|omp>-<12 hex>-<pid>.sock` that is a socket sends `hello` with a 1-second timeout, all at once. The reply is parsed field by field into a `Target`; anything off, including an agent or instance that differs from the file name or a session id its host would not accept (it becomes part of a send target and reaches Claude's note unquoted), makes the session unreadable with the reason. pi's rule is its own `assertValidSessionId`, `^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`. omp mints UUIDv7 ids and states a rule only for imported sessions, `^[A-Za-z0-9_-]{1,128}$`, which `agents.ts` applies to every omp id; omp loads a local session file whatever its id, and such a session is listed as unreadable. Two TUIs can hold one session id, and the hooks would draw, name and notify such a session twice, so `agents.ts` lists it once: the most urgent status of its twins (`needsApproval`, then `working`, then `idle`), the earliest `turnStartedAt` among the twins with that status, and the other fields of the twin with the lowest instance. Other files are reported apart, as stray files, because no agent can be named for them. `cli.ts` runs the Codex check and this one together and reports a failure of either in `nearby`'s `failed` list, so one failing does not hide the other's sessions.
 
-**Known limits.** Open as of 2026-11-10. Alex chose to document the first five rather than fix them:
+**Known limits.** Open as of 2026-11-10. The first five are documented on purpose rather than fixed:
 
 - After `abandon` drops a dispatched job, its brief can still appear. When it joins the run of the next job, that job can end with the abandoned brief's answer as its own: `completed`, `merged: false`, and only `userIntervened: true` hints at it.
 - A `dispatching` job whose owner is gone is settled `failed`, "whether it finished is unknown". With no 15-second admission limit a job can stay `dispatching` for long, so this comes up more often, and the brief can still run after the job is settled: omp keeps a steered brief across Escape and delivers it when the person resumes, and pi can put it back in the editor, where Enter runs it.
@@ -492,7 +564,9 @@ Measured with `npm run protocol` against an isolated daemon. Rerun it after a Co
 
 Rerun on codex-cli 0.163.0 on 2026-10-19: all three facts hold, and the e2e harness now pins 0.163.0.
 
-Rerun on codex-cli 0.178.0 on 2026-12-17 with the two settings facts below: all five hold, and the e2e harness pins 0.178.0.
+Rerun on codex-cli 0.178.0 on 2026-12-17 with the two settings facts below: all five hold, and the e2e harness pinned 0.178.0.
+
+Rerun on codex-cli 0.180.0 on 2026-12-29: all five hold, and the e2e harness pins 0.180.0. With no `approvals_reviewer` in its config, 0.180.0 granted the request of the approval fact by itself and showed no prompt, so the harness names the reviewer, `user` or `auto_review`.
 
 ### Queue listing
 
@@ -521,6 +595,8 @@ Measured against the live daemon with read-only calls, and against an isolated `
 
 A loaded thread that has no stored message cannot be read: `thread/read` with `includeTurns` fails with `list_turns is not supported yet` or `rollout ... is empty`. During a session's first turn Codex loads a second, short-lived thread, so `thread/loaded/list` can return more than one id for a single TUI.
 
+`thread/resume` on a thread that has had no message fails with error `-32600` and `no rollout found for thread id` (measured on codex-cli 0.180.0, 2026-12-29). claude-errands reads a thread's settings with that call, so such a thread refuses a talk, and a brief when `send` knows Claude's permission mode, until the person types one message in it.
+
 ### Commit under workspace-write
 
 The workspace sandbox keeps the `.git` directory of the folder Codex runs in read-only, so a commit there is blocked unless Codex is started with `--add-dir <repo>/.git`. The `.git` of a repository nested below that folder is writable (measured on 0.163.0 on 2026-10-19 with `codex exec -s workspace-write`).
@@ -540,3 +616,33 @@ While the TUI shows "Would you like to run the following command?", `thread.stat
 - `thread/resume` with `excludeTurns: true` returns the thread's sandbox, approval policy, approvals reviewer and active permission profile, and leaves an idle thread's status and turns as they were.
 - After `thread/settings/update` adds a folder outside the workspace to the writable roots, turns network on and sets the policy to `never`, the next queued job writes in that folder and runs without `CODEX_SANDBOX_NETWORK_DISABLED`. Updating back to the settings read first returns the read exactly, and the next job can no longer write there and has network off again.
 - Once the thread unloads (status `notLoaded`), `thread/settings/update` fails with error `-32600`. Loading the thread again drops the widened sandbox, and a `thread/resume` that carries the earlier approval policy and reviewer puts back the rest.
+
+### Messages during a turn (codex-cli 0.180.0, measured 2026-12-29)
+
+Two spikes on isolated daemons, with a thread open in a Codex TUI:
+
+- `turn/steer` with `threadId`, `input`, `expectedTurnId` and `clientUserMessageId` adds a message to the running turn. The pane shows it, and the model acts on it after its current command. The daemon refuses a turn id that is no longer the running one, and an idle thread, with error `-32600`.
+- `thread/turns/list` with `limit` and `itemsView: "full"` returns the newest turns with their items, also while a turn runs.
+- A plugin manifest at `.codex-plugin/plugin.json` can name its own MCP server and skills. Codex then loads those and not the `skills/` folder at the plugin root.
+- The agent calls the plugin's tool without an approval prompt under `never` and under `on-request`, both with `workspace-write`, the second with approvals going to the person (`npm run talk-e2e`) and to Codex's reviewer. Under `on-request` with `read-only` no prompt came either, in a run whose config named no reviewer, where 0.180.0 grants requests by itself; with approvals going to the person that case is not measured. The tool's annotations set `readOnlyHint`, `destructiveHint` and `openWorldHint` to false.
+- The MCP server runs outside the sandbox and can write the state directory.
+- A `tools/call` request names the thread in `_meta.threadId`, the turn in `_meta["x-codex-turn-metadata"].turn_id` and the call in `_meta.callId`.
+
+- A session started under a running daemon gets the plugin's tool, with no daemon restart. A session that was already open does not get it.
+
+Not measured: the tool under a named permission profile.
+
+### Read-only turns (codex-cli 0.180.0, measured 2026-12-29)
+
+A talk depends on these. Each is a fact of `npm run protocol`, by the name in the first column, on an isolated daemon whose thread can write its workspace. Each turn that must not write follows one in the same thread that could.
+
+| Fact | Result | Runs |
+|---|---|---|
+| `readonly` | With `readOnly`, no network and policy `never`, Codex refused shell writes inside and outside the workspace and a patch. `message_claude` stored its message without a prompt. | 3 |
+| `restore-early` | With the thread's settings put back while the turn ran, that turn still could not write, and the next one could. | 1 |
+| `restore-steer` | The same, with the write asked for by a `turn/steer` after the settings were back. | 1 |
+| `restart`, settings still read-only | The daemon waited 60 seconds for the turn, then stopped it. Codex continued it in a new turn, still read-only, and wrote nothing. | 3 |
+| `restart`, settings already back | Codex did not continue the turn within 60 seconds and wrote nothing. A later continuation was not looked for. | 3 |
+| `queue-delete` | `thread/queue/delete` removed a queued submission, which never ran. For a running one it answered `deleted: false`. | 1 |
+
+The `profile` fact checks a thread under the `:workspace` permission profile. The read-only settings clear the profile. Putting back the sandbox alone leaves the thread without it, and putting it back by its id restores it. An update of the approval settings alone leaves the profile and the sandbox as they are.

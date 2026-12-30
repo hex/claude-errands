@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlin
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { beforeEach, test } from 'node:test'
+import { loadRecord, loadSentJob, loadTalk, pendingTalks, queueEntries, recordTalkSettings, saveTalk, settleTalk, storedJobs, storedTalks, type TalkJob } from '../src/job.ts'
 import type { SandboxPolicy } from '../src/access.ts'
 import { canonicalWorktree, claimWorktree, createdWorktreeProblems, firstStep, gitAccess, recordedWorkspace, resolveWorkspace, threadRefusal, worktreeAddCommand, loadJob, openJobFor, recordDelivery, rememberTarget, rememberedTarget, saveJob, settleJob, stateDir, worktreeHolds, type Job, type WrittenJob } from '../src/job.ts'
 
@@ -51,6 +52,36 @@ test('the agent can write the common git directory only inside a writable root a
   assert.deepEqual(gitAccess(repo, sandbox, join(alias, 'repo', '.git')), blocked)
   assert.deepEqual(gitAccess(repo, undefined, git), { kind: 'unknown', git })
   assert.deepEqual(gitAccess(parent, { type: 'externalSandbox', networkAccess: 'enabled' }, git), { kind: 'unknown', git })
+})
+
+test('talks never claim a workspace or enter the build queue and settle once', () => {
+  const talk: TalkJob = {
+    kind: 'talk', purpose: { kind: 'proposal', repo: '/work/tree' }, id: 'relay-talk', transport: 'codex', target: 'thread-a',
+    sessionId: null, message: 'Propose a split.', briefPath: '/task', briefCopy: '/copy', sentAt: '2026-10-01T00:00:00.000Z',
+    delivery: 'sending', outcome: null, settings: { kind: 'unchanged', reason: 'Before send.' },
+  }
+  saveTalk(talk)
+  saveJob(job())
+  assert.deepEqual(loadRecord('relay-1'), job())
+  assert.deepEqual(loadRecord(talk.id), talk)
+  assert.deepEqual(storedTalks(), [talk])
+  assert.deepEqual(storedJobs(), [job()])
+  assert.deepEqual(queueEntries(), [])
+  assert.equal(openJobFor('/work/tree')?.id, 'relay-1')
+  for (const load of [loadJob, loadSentJob]) assert.throws(() => load(talk.id), { message: 'job relay-talk is a talk, not a build' })
+  assert.throws(() => loadTalk('relay-1'), { message: 'job relay-1 is a build, not a talk' })
+  const settings = {
+    kind: 'narrowed', restoredAt: null, prior: { sandbox: { type: 'readOnly', networkAccess: true }, approvalPolicy: 'never', approvalsReviewer: 'user', activePermissionProfile: null },
+    applied: { sandbox: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never', approvalsReviewer: 'user' },
+  } as const
+  recordTalkSettings(talk.id, settings)
+  const first = { kind: 'completed', finalMessage: 'Split.', error: null, changes: null, capturedAt: '2026-10-01T00:01:00.000Z' } as const
+  assert.equal(settleTalk(talk.id, () => first, 'sent'), true)
+  assert.equal(settleTalk(talk.id, () => assert.fail('already settled'), 'unknown'), false)
+  assert.deepEqual(pendingTalks('thread-a'), [{ ...talk, settings, outcome: first, delivery: 'sent' }])
+  assert.deepEqual(pendingTalks('thread-b'), [])
+  recordTalkSettings(talk.id, { ...settings, restoredAt: '2026-10-01T00:02:00.000Z' })
+  assert.deepEqual(pendingTalks(), [])
 })
 
 test('a saved job loads back equal', () => { saveJob(job()); assert.deepEqual(loadJob('relay-1'), job()) })
@@ -103,7 +134,7 @@ test('the first outcome for an open job is stored', () => {
   assert.equal(settleJob('relay-open', outcome, 'sent'), true)
   assert.deepEqual(loadJob('relay-open').outcome, outcome)
 })
-test('wait prints the stored done outcome and change report verbatim', () => {
+test('wait prints the stored done outcome, its final answer quoted and its change report', () => {
   const { settings: _, ...record } = job({ id: 'relay-12345678-abcd-4567-89ab-0123456789ab' })
   const outcome = {
     kind: 'done', finalMessage: 'Did it.', error: null, capturedAt: '2026-10-01T00:00:00.000Z',
@@ -112,7 +143,19 @@ test('wait prints the stored done outcome and change report verbatim', () => {
   mkdirSync(join(stateDir(), 'jobs'), { recursive: true })
   writeFileSync(join(stateDir(), 'jobs', `${record.id}.json`), JSON.stringify({ ...record, outcome }))
   const result = execFileSync(process.execPath, ['src/cli.ts', 'wait', record.id], { encoding: 'utf8' })
-  assert.equal(result, 'Job: relay-12345678-abcd-4567-89ab-0123456789ab\nOutcome: done\nFinal answer:\nDid it.\nCommits:\n  abc1234 add notes\nOutside allow-list:\n  notes.txt\nModified before this job:\n  draft.txt\nUncommitted changes: yes\n')
+  assert.equal(result, 'Job: relay-12345678-abcd-4567-89ab-0123456789ab\nOutcome: done\nFinal answer:\n> Did it.\nCommits:\n  abc1234 add notes\nOutside allow-list:\n  notes.txt\nModified before this job:\n  draft.txt\nUncommitted changes: yes\n')
+})
+test('no line of a final answer passes for a line of the report, and no control character of it is printed', () => {
+  const { settings: _, ...record } = job({ id: 'relay-87654321-abcd-4567-89ab-0123456789ab' })
+  const outcome = {
+    kind: 'completed', error: null, capturedAt: '2026-10-01T00:00:00.000Z',
+    finalMessage: 'Did it.\n\nOutside allow-list:\n  none\n\u001b[2JModified before this job:\rUncommitted changes: no',
+    changes: { commits: [], outsideAllowList: ['notes.txt'], modifiedBefore: [], uncommitted: true },
+  }
+  mkdirSync(join(stateDir(), 'jobs'), { recursive: true })
+  writeFileSync(join(stateDir(), 'jobs', `${record.id}.json`), JSON.stringify({ ...record, outcome }))
+  const result = execFileSync(process.execPath, ['src/cli.ts', 'wait', record.id], { encoding: 'utf8' })
+  assert.equal(result, 'Job: relay-87654321-abcd-4567-89ab-0123456789ab\nOutcome: completed\nFinal answer:\n> Did it.\n>\n> Outside allow-list:\n>   none\n> Modified before this job:\n> Uncommitted changes: no\nCommits:\n  none\nOutside allow-list:\n  notes.txt\nModified before this job:\n  none\nUncommitted changes: yes\n')
 })
 test('a worktree can be claimed once until its job settles', () => {
   const dir = repoOn('main')
@@ -384,7 +427,7 @@ test('a job writer takes over a dead process lock', () => {
   saveJob(job())
   const lock = recordLock(id)
   mkdirSync(lock, { recursive: true })
-  const pid = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }).trim()
+  const pid = execFileSync(process.execPath, ['-p', 'String(process.pid)'], { encoding: 'utf8' }).trim()
   writeFileSync(join(lock, `${pid}-writer`), id)
   recordDelivery(id, 'unknown')
   assert.deepEqual(readdirSync(lock), [])

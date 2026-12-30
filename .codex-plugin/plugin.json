@@ -1,0 +1,14 @@
+{
+  "name": "claude-errands",
+  "version": "2026.12.7",
+  "description": "Talk to Claude while you work on a job it handed you with claude-errands.",
+  "author": {
+    "name": "hex",
+    "url": "https://github.com/hex"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/hex/claude-errands",
+  "repository": "https://github.com/hex/claude-errands",
+  "mcpServers": "./codex/mcp.json",
+  "skills": "./codex/skills"
+}

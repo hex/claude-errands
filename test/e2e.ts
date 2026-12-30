@@ -107,7 +107,7 @@ const inRepository = async (isolated: Isolated): Promise<void> => {
   const question = run(isolated, 'question', `Rename the function ${c} to its new name. The new name is not given here; you must ask for it. Do not guess and do not change any file.`)
   assert.match(question, /^Outcome: completed$/m)
   assert.deepEqual(section(question, 'Commits'), ['none'])
-  assert.match(question, /^Final answer:\n\s*\S[\s\S]*?\nCommits:$/m)
+  assert.match(question, /^Final answer:\n(?:>.*\n)*> .*\S.*\n(?:>.*\n)*Commits:$/m)
 
   const e = token()
   writeFileSync(join(isolated.repo, 'other.txt'), 'before\n')

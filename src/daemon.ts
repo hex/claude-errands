@@ -77,6 +77,13 @@ const parseItem = (raw: unknown, threadId: string): RawItem => {
   }
 }
 
+const parseTurn = (turn: unknown, threadId: string): RawTurn => {
+  if (!isRecord(turn) || typeof turn.id !== 'string' || typeof turn.status !== 'string' || !Array.isArray(turn.items)) {
+    throw new Error(`thread ${threadId} has a malformed turn: ${JSON.stringify(turn).slice(0, 300)}`)
+  }
+  return { id: turn.id, ...(typeof turn.rootTurnId === 'string' ? { rootTurnId: turn.rootTurnId } : {}), status: turn.status, error: turn.error ?? null, items: turn.items.map(item => parseItem(item, threadId)) }
+}
+
 const parseThread = (result: unknown, threadId: string): RawThread => {
   const thread = isRecord(result) ? result.thread : undefined
   if (!isRecord(thread) || !Array.isArray(thread.turns) || !isRecord(thread.status) || typeof thread.status.type !== 'string') {
@@ -89,12 +96,7 @@ const parseThread = (result: unknown, threadId: string): RawThread => {
     preview: typeof thread.preview === 'string' ? thread.preview : '',
     // Only an active thread carries flags, such as waitingOnApproval.
     status: { type: thread.status.type, activeFlags: Array.isArray(thread.status.activeFlags) ? thread.status.activeFlags.filter(flag => typeof flag === 'string') : [] },
-    turns: thread.turns.map(turn => {
-      if (!isRecord(turn) || typeof turn.id !== 'string' || typeof turn.status !== 'string' || !Array.isArray(turn.items)) {
-        throw new Error(`thread ${threadId} has a malformed turn: ${JSON.stringify(turn).slice(0, 300)}`)
-      }
-      return { id: turn.id, ...(typeof turn.rootTurnId === 'string' ? { rootTurnId: turn.rootTurnId } : {}), status: turn.status, error: turn.error ?? null, items: turn.items.map(item => parseItem(item, threadId)) }
-    }),
+    turns: thread.turns.map(turn => parseTurn(turn, threadId)),
   }
 }
 
@@ -203,7 +205,7 @@ export class Daemon {
   }
 
   // initialize -> initialized -> the request. The daemon also pushes notifications; only frames answering ids 1 and 2 matter.
-  private call(method: string, params: unknown): Promise<unknown> {
+  private call(method: string, params: unknown, onRequest?: () => void): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(`ws+unix://${this.socket}:/`)
       const fail = (error: Error): void => {
@@ -212,6 +214,10 @@ export class Daemon {
         reject(error)
       }
       const timer = setTimeout(() => fail(new Error(`daemon ${method} got no answer within ${CALL_TIMEOUT_MS} ms`)), CALL_TIMEOUT_MS)
+      ws.once('close', () => {
+        clearTimeout(timer)
+        reject(new Error(`daemon ${method} closed before answering`))
+      })
       ws.on('error', error => fail(new Error(`daemon ${method} on ${this.socket}: ${error.message}`)))
       // The reply id the connection waits for: 1 until initialize answers, then 2. A reply to the other id is invalid.
       let awaiting: 1 | 2 = 1
@@ -241,6 +247,7 @@ export class Daemon {
           awaiting = 2
           ws.send(JSON.stringify({ method: 'initialized' }))
           ws.send(JSON.stringify({ id: 2, method, params }))
+          onRequest?.()
           return
         }
         clearTimeout(timer)
@@ -254,9 +261,10 @@ export class Daemon {
     return parseSettings(await this.call('thread/resume', { threadId, excludeTurns: true }), threadId, jobId)
   }
 
-  async updateSettings(threadId: string, settings: JobSettings): Promise<void> {
-    const { sandbox: sandboxPolicy, approvalPolicy, approvalsReviewer } = settings
-    const result = await this.call('thread/settings/update', { threadId, sandboxPolicy, approvalPolicy, approvalsReviewer })
+  async updateSettings(threadId: string, settings: JobSettings | Omit<JobSettings, 'sandbox'>, permissions?: string): Promise<void> {
+    const { approvalPolicy, approvalsReviewer } = settings
+    const policy = permissions !== undefined ? { permissions } : 'sandbox' in settings ? { sandboxPolicy: settings.sandbox } : {}
+    const result = await this.call('thread/settings/update', { threadId, ...policy, approvalPolicy, approvalsReviewer })
     if (!isRecord(result) || Object.keys(result).length !== 0) {
       throw new Error(`thread ${threadId} received invalid thread/settings/update result ${JSON.stringify(result)}`)
     }
@@ -275,12 +283,62 @@ export class Daemon {
     }
   }
 
-  async threadStatus(threadId: string): Promise<string> {
-    return parseThread(await this.call('thread/read', { threadId, includeTurns: false }), threadId).status.type
+  async threadInfo(threadId: string): Promise<RawThread> {
+    return parseThread(await this.call('thread/read', { threadId, includeTurns: false }), threadId)
   }
 
-  async queueAdd(threadId: string, text: string, clientId: string): Promise<void> {
-    await this.call('thread/queue/add', { threadId, input: [{ type: 'text', text }], clientUserMessageId: clientId })
+  async threadStatus(threadId: string): Promise<string> {
+    return (await this.threadInfo(threadId)).status.type
+  }
+
+  async *newestTurns(threadId: string): AsyncGenerator<RawTurn & { startedAt: number | null }> {
+    let cursor: string | null = null
+    const seen = new Set<string>()
+    do {
+      // Newest first by default. A single older turn can push an otherwise small page over the socket limit.
+      const page = await this.call('thread/turns/list', { threadId, cursor, limit: 1, itemsView: 'full' })
+      if (!isRecord(page) || !Array.isArray(page.data) || !(page.nextCursor === null || typeof page.nextCursor === 'string')) {
+        throw new Error(`daemon thread/turns/list for ${threadId} returned an invalid page: ${JSON.stringify(page).slice(0, 300)}`)
+      }
+      for (const raw of page.data) {
+        const turn = parseTurn(raw, threadId)
+        const startedAt: unknown = raw.startedAt
+        if (startedAt !== null && (typeof startedAt !== 'number' || !Number.isSafeInteger(startedAt))) {
+          throw new Error(`thread ${threadId} turn ${turn.id} has invalid startedAt: ${JSON.stringify(startedAt)}`)
+        }
+        yield { ...turn, startedAt }
+      }
+      cursor = page.nextCursor
+      if (cursor !== null) {
+        if (seen.has(cursor)) throw new Error(`thread ${threadId} repeated turn cursor ${cursor}`)
+        seen.add(cursor)
+      }
+    } while (cursor !== null)
+  }
+
+  async steer(threadId: string, expectedTurnId: string, message: { id: string; text: string }, onRequest: () => void): Promise<void> {
+    const result = await this.call('turn/steer', {
+      threadId, expectedTurnId, input: [{ type: 'text', text: message.text }], clientUserMessageId: message.id,
+    }, onRequest)
+    if (!isRecord(result) || result.turnId !== expectedTurnId) {
+      throw new Error(`thread ${threadId} expected turn/steer to confirm ${expectedTurnId}, received ${JSON.stringify(result)}`)
+    }
+  }
+
+  async queueAdd(threadId: string, text: string, clientId: string): Promise<string | undefined> {
+    const result = await this.call('thread/queue/add', { threadId, input: [{ type: 'text', text }], clientUserMessageId: clientId })
+    if (!isRecord(result) || !isRecord(result.queuedSubmission) || result.queuedSubmission.clientUserMessageId !== clientId ||
+      typeof result.queuedSubmission.id !== 'string' || !result.queuedSubmission.id) {
+      // A build needs only the successful RPC. A talk needs the id to cancel a parked submission.
+      return undefined
+    }
+    return result.queuedSubmission.id
+  }
+
+  async queueDelete(threadId: string, queuedSubmissionId: string): Promise<boolean> {
+    const result = await this.call('thread/queue/delete', { threadId, queuedSubmissionId })
+    if (!isRecord(result) || typeof result.deleted !== 'boolean') throw new Error(`daemon thread/queue/delete for ${threadId} submission ${queuedSubmissionId} returned ${JSON.stringify(result)}`)
+    return result.deleted
   }
 
   async queueList(threadId: string): Promise<unknown[]> {
@@ -296,7 +354,7 @@ export class Daemon {
       if (!(error instanceof DaemonCallError && error.isTurnlessThread())) throw error
       // codex-cli 0.162.1 refuses includeTurns for a thread that has never run a turn (measured 2026-10-14):
       // read it without turns, so a fresh session can take its first brief.
-      return parseThread(await this.call('thread/read', { threadId, includeTurns: false }), threadId)
+      return this.threadInfo(threadId)
     }
   }
 

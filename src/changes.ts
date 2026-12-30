@@ -1,7 +1,8 @@
 // ABOUTME: Records what a worktree looked like when a job was sent, and reports what changed since:
 // ABOUTME: commits, files outside the brief's allow-list, files another branch brought in, and files already modified beforehand.
-import { existsSync } from 'node:fs'
-import { join, matchesGlob } from 'node:path'
+import { createHash } from 'node:crypto'
+import { lstatSync, readlinkSync } from 'node:fs'
+import { dirname, join, matchesGlob } from 'node:path'
 import { git, gitReading, gitResult } from './git.ts'
 
 // branchesAtSend: the local and remote-tracking branches that held commits the base commit lacks at send time, by full
@@ -21,21 +22,61 @@ const nulSeparated = (output: string): string[] => output.split('\0').filter(ent
 const dirtyPaths = (worktree: string): string[] =>
   nulSeparated(git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames')).map(entry => entry.slice(3))
 
+// Git resolves the nested .git whether it is a directory, file or symlink. Explicit --git-dir
+// prevents Git from finding the parent repository if the nested one is gone.
+const directoryState = (folder: string): string => {
+  const metadata = lstatSync(join(folder, '.git'), { throwIfNoEntry: false })
+  if (!metadata) return 'directory'
+  const head = gitResult(folder, ['--git-dir=.git', 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])
+  if (head.error) throw head.error
+  if (head.status === null) throw new Error(`Git stopped while reading HEAD in ${folder}: ${head.signal}`)
+  if (head.status === 1) return 'repo:unborn'
+  if (head.status !== 0) return 'repo:unreadable'
+  return `repo:${head.stdout.trim()}`
+}
+
 // Working tree and index together: a path counts as untouched only when neither changed since the baseline. One git
-// run hashes the working tree and one lists the index, whatever the number of paths: a session folder can hold
+// run hashes regular files and one lists the index, whatever the number of paths: a session folder can hold
 // thousands of untracked files, and two runs per path took minutes there. hash-object --stdin-paths reads one path per
 // line and unquotes a line that starts with a double quote, so such a path is hashed on its own.
 const contentHashes = (worktree: string, paths: string[]): [string, string][] => {
   if (paths.length === 0) return []
-  const present = paths.filter(path => existsSync(join(worktree, path)))
-  const listable = present.filter(path => !path.includes('\n') && !path.startsWith('"'))
   const working = new Map<string, string>()
+  const listable: string[] = []
+  // A directory containing a baseline path can itself have been replaced by a link.
+  const directories = new Map<string, boolean>([['.', true]])
+  const isDirectory = (path: string): boolean => {
+    const known = directories.get(path)
+    if (known !== undefined) return known
+    const present = isDirectory(dirname(path)) && lstatSync(join(worktree, path), { throwIfNoEntry: false })?.isDirectory() === true
+    directories.set(path, present)
+    return present
+  }
+  for (const path of paths) {
+    if (!isDirectory(dirname(path))) continue
+    // Git lists untracked repositories with a slash. A trailing slash makes lstat follow a replacement link.
+    const file = join(worktree, path.replace(/\/$/, ''))
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (stat.isSymbolicLink()) {
+      const target = readlinkSync(file, { encoding: 'buffer' })
+      working.set(path, `link:${createHash('sha256').update(target).digest('hex')}`)
+    } else if (stat.isDirectory()) {
+      working.set(path, directoryState(file))
+    } else if (path.endsWith('/')) {
+      // The former directory is gone. Git reports the replacement file under its own name.
+      continue
+    } else if (path.includes('\n') || path.startsWith('"')) {
+      working.set(path, git(worktree, 'hash-object', '--', path).trim())
+    } else {
+      listable.push(path)
+    }
+  }
   if (listable.length > 0) {
     const hashes = gitReading(worktree, listable.map(path => `${path}\n`).join(''), 'hash-object', '--stdin-paths').split('\n').filter(line => line !== '')
     if (hashes.length !== listable.length) throw new Error(`git hash-object --stdin-paths in ${worktree} gave ${hashes.length} hashes for ${listable.length} paths`)
     hashes.forEach((hash, index) => working.set(listable[index] ?? '', hash))
   }
-  for (const path of present) if (!working.has(path)) working.set(path, git(worktree, 'hash-object', '--', path).trim())
   const staged = new Map<string, string[]>()
   for (const entry of nulSeparated(git(worktree, 'ls-files', '--stage', '-z'))) {
     const tab = entry.indexOf('\t')

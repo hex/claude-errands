@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "claude-errands": {
+      "command": "node",
+      "args": [
+        "./codex/server.ts"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "CODEX_HOME",
+        "XDG_STATE_HOME"
+      ]
+    }
+  }
+}

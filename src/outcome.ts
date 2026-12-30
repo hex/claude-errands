@@ -1,10 +1,11 @@
 // ABOUTME: Reports how the turn ended and what changed in the job's worktree.
-// ABOUTME: A completed turn without a valid worktree it was to create ends as no-worktree.
+// ABOUTME: A completed turn without a valid worktree it was to create ends as no-worktree, and one that left Claude a question
+// ABOUTME: nobody answered ends as blocked.
 import { reportChanges } from './changes.ts'
-import { createdWorktreeProblems, type SentJob, type Outcome } from './job.ts'
+import { createdWorktreeProblems, type SentJob, type Outcome, type TalkOutcome } from './job.ts'
 import type { EndedTurn } from './transport.ts'
 
-export type OutcomeKind = 'completed' | 'failed' | 'no-worktree'
+export type OutcomeKind = 'completed' | 'failed' | 'no-worktree' | 'blocked'
 
 export const classify = (turn: EndedTurn): EndedTurn['status'] => turn.status
 
@@ -20,4 +21,17 @@ export const captureOutcome = (job: SentJob, turn: EndedTurn): Outcome => {
     return { kind, finalMessage: turn.finalMessage, error, changes: null, capturedAt, ...runFacts }
   }
   return { kind: classify(turn), finalMessage: turn.finalMessage, error: turn.error, changes: reportChanges(job.worktree, job.baseline, job.allowedPaths), capturedAt, ...runFacts }
+}
+
+export const captureTalkOutcome = (turn: EndedTurn): TalkOutcome => ({
+  kind: turn.status, finalMessage: turn.finalMessage, error: turn.error, capturedAt: new Date().toISOString(), changes: null,
+  ...(turn.resumedAfterRestart ? { resumedAfterRestart: true } : {}),
+})
+
+// The outcome of a job whose agent sent the messages unansweredBlocked names, which say that it cannot go on without an answer
+// and which no tell answered.
+export function withUnanswered(outcome: TalkOutcome, unansweredBlocked: string[]): TalkOutcome
+export function withUnanswered(outcome: Outcome, unansweredBlocked: string[]): Outcome
+export function withUnanswered(outcome: Outcome, unansweredBlocked: string[]): Outcome {
+  return outcome.kind === 'completed' && unansweredBlocked.length > 0 ? { ...outcome, kind: 'blocked', blockedMessages: unansweredBlocked } : outcome
 }

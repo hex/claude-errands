@@ -2,7 +2,7 @@
 // ABOUTME: uncommitted since a job's baseline, split by the brief's allow-list.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -348,4 +348,175 @@ test('a file main brought in that the job then deleted is outside the allow-list
   repo.run('commit', '-q', '-m', 'delete upstream doc')
   const report = reportChanges(repo.dir, repo.baseline, ['src/**'])
   assert.deepEqual([report.outsideAllowList, report.broughtIn], [['docs/up.md'], undefined])
+})
+
+test('an untracked directory link can be baselined', () => {
+  const repo = scratch()
+  symlinkSync('.', join(repo.dir, 'link'))
+  const baseline = captureBaseline(repo.dir)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).modifiedBefore, ['link'])
+})
+
+test('a tracked file replaced by a directory link can be baselined', () => {
+  const repo = scratch()
+  const path = join(repo.dir, 'other.txt')
+  rmSync(path)
+  symlinkSync('.', path)
+  const baseline = captureBaseline(repo.dir)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).modifiedBefore, ['other.txt'])
+})
+
+test('retargeting a link to identical content counts as a change', () => {
+  const repo = scratch()
+  repo.write('copy', 'one\n')
+  const link = join(repo.dir, 'link')
+  symlinkSync('other.txt', link)
+  const baseline = captureBaseline(repo.dir)
+  rmSync(link)
+  symlinkSync('copy', link)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['link'])
+})
+
+test('editing a target leaves its link unchanged', () => {
+  const repo = scratch()
+  symlinkSync('other.txt', join(repo.dir, 'link'))
+  const baseline = captureBaseline(repo.dir)
+  repo.write('other.txt', 'edited')
+  const report = reportChanges(repo.dir, baseline, [])
+  assert.deepEqual([report.modifiedBefore, report.outsideAllowList], [['link'], ['other.txt']])
+})
+
+test('retargeting a broken link counts as a change', () => {
+  const repo = scratch()
+  const link = join(repo.dir, 'link')
+  symlinkSync('missing', link)
+  const baseline = captureBaseline(repo.dir)
+  rmSync(link)
+  symlinkSync('elsewhere', link)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['link'])
+})
+
+test('removing a broken link counts as a change', () => {
+  const repo = scratch()
+  const link = join(repo.dir, 'link')
+  symlinkSync('missing', link)
+  const baseline = captureBaseline(repo.dir)
+  rmSync(link)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['link'])
+})
+
+test('a link differs from a file containing its target name', () => {
+  const repo = scratch()
+  repo.write('target', 'target')
+  repo.write('file', 'target')
+  const baseline = captureBaseline(repo.dir)
+  const path = join(repo.dir, 'file')
+  rmSync(path)
+  symlinkSync('target', path)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['file'])
+})
+
+test('a directory replaced by a link does not hide a missing child', () => {
+  const repo = scratch()
+  repo.write('dir/file', 'same')
+  repo.write('copy/file', 'same')
+  const baseline = captureBaseline(repo.dir)
+  rmSync(join(repo.dir, 'dir'), { recursive: true })
+  symlinkSync('copy', join(repo.dir, 'dir'))
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['dir', 'dir/file'])
+})
+
+test('a file replaced by a directory counts as changed', () => {
+  const repo = scratch()
+  repo.write('file', 'content')
+  const baseline = captureBaseline(repo.dir)
+  rmSync(join(repo.dir, 'file'))
+  mkdirSync(join(repo.dir, 'file'))
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['file'])
+})
+
+test('a nested repository without a commit has an unborn HEAD', () => {
+  const repo = scratch()
+  repo.run('init', '-q', '-b', 'main', 'nested')
+  const baseline = captureBaseline(repo.dir)
+  assert.equal(baseline.dirty['nested/'], 'repo:unborn index:absent')
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).modifiedBefore, ['nested/'])
+})
+
+const withNestedRepo = () => {
+  const repo = scratch()
+  repo.run('init', '-q', '-b', 'main', 'nested')
+  repo.run('-C', 'nested', 'commit', '-q', '--allow-empty', '-m', 'initial')
+  return repo
+}
+
+test('a nested repository records HEAD and ignores inner edits', () => {
+  const repo = withNestedRepo()
+  const head = execFileSync('git', ['-C', join(repo.dir, 'nested'), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  const baseline = captureBaseline(repo.dir)
+  assert.equal(baseline.dirty['nested/'], `repo:${head} index:absent`)
+  repo.write('nested/note', 'draft')
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).modifiedBefore, ['nested/'])
+})
+
+test('a commit in a nested repository counts as a change', () => {
+  const repo = withNestedRepo()
+  const baseline = captureBaseline(repo.dir)
+  repo.run('-C', 'nested', 'commit', '-q', '--allow-empty', '-m', 'second')
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['nested/'])
+})
+
+test('a nested repository losing its git directory counts as changed', () => {
+  const repo = withNestedRepo()
+  const baseline = captureBaseline(repo.dir)
+  rmSync(join(repo.dir, 'nested', '.git'), { recursive: true })
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['nested/'])
+})
+
+test('a link replacing a nested repository preserves both reported names', () => {
+  const repo = withNestedRepo()
+  const baseline = captureBaseline(repo.dir)
+  const path = join(repo.dir, 'nested')
+  rmSync(path, { recursive: true })
+  symlinkSync('.', path)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['nested', 'nested/'])
+})
+
+test('a changed submodule with a git file is compared by HEAD', () => {
+  const repo = scratch()
+  repo.run('init', '-q', '-b', 'main', '--separate-git-dir', join(repo.dir, '.git', 'inner'), 'sub')
+  const commit = (name: string) => repo.run('-C', 'sub', 'commit', '-q', '--allow-empty', '-m', name)
+  commit('initial')
+  repo.run('add', '--no-warn-embedded-repo', 'sub')
+  repo.run('commit', '-q', '-m', 'track submodule')
+  commit('second')
+  const baseline = captureBaseline(repo.dir)
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).modifiedBefore, ['sub'])
+  commit('third')
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['sub'])
+})
+
+test('a file replacing a nested repository counts as changed', () => {
+  const repo = withNestedRepo()
+  const baseline = captureBaseline(repo.dir)
+  rmSync(join(repo.dir, 'nested'), { recursive: true })
+  repo.write('nested', 'file')
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['nested', 'nested/'])
+})
+
+test('a nested repository that loses HEAD is reported as changed', () => {
+  const repo = withNestedRepo()
+  const baseline = captureBaseline(repo.dir)
+  rmSync(join(repo.dir, 'nested', '.git', 'HEAD'))
+  assert.ok(reportChanges(repo.dir, baseline, []).outsideAllowList.includes('nested/'))
+})
+
+test('a commit in a nested repository with symlinked metadata counts as a change', () => {
+  const repo = withNestedRepo()
+  const metadata = join(repo.dir, 'nested', '.git')
+  renameSync(metadata, join(repo.dir, '.git', 'inner'))
+  symlinkSync('../.git/inner', metadata)
+  const baseline = captureBaseline(repo.dir)
+  repo.run('-C', 'nested', 'commit', '-q', '--allow-empty', '-m', 'second')
+  assert.deepEqual(reportChanges(repo.dir, baseline, []).outsideAllowList, ['nested/'])
 })

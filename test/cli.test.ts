@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
-const USAGE = 'claude-errands: usage: cli.ts send <brief> [--target <id> | --after <jobId>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | setup-pi\n'
+const USAGE = 'claude-errands: usage: cli.ts send <brief> [--target <id> | --after <jobId>] | send <file> --talk --repo <path> [--base <commit> --head <commit>] [--target <id>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] [--seen <messageId>] | tell <jobId> (<text> | -) [--answers <messageId>[,<messageId>...] | --follow-up] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | setup-pi\n'
 const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
 
 const scratch = (t: TestContext): string => {
@@ -147,6 +147,27 @@ for (const argument of [`./${canonical}`, canonical.toUpperCase(), canonical.rep
     assert.equal(existsSync(join(home, 'state', 'claude-errands', 'locks')), false)
   })
 }
+
+test('tell rejects a job id that is a path before reading a record', t => {
+  const result = cli(t, 'tell', `../jobs/${canonical}`, 'Use 404.')
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `claude-errands: invalid job id "../jobs/${canonical}". Expected errand-<uuid> or relay-<uuid> with lowercase hexadecimal digits in 8-4-4-4-12 form.\n`])
+})
+
+test('wait and send take no text, only wait takes --seen, and only tell takes --answers or --follow-up, not both', t => {
+  for (const args of [['wait', canonical, 'text'], ['send', 'brief.md', 'text'], ['abandon', canonical, '--seen', 'm1'], ['send', 'brief.md', '--follow-up'], ['wait', canonical, '--answers', 'm1'], ['tell', canonical, 'Use 404.', '--answers', 'm1', '--follow-up']]) {
+    const result = cli(t, ...args)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', USAGE])
+  }
+})
+
+test('a talk needs a repository, both commits or neither, and nothing to queue behind, and only send takes its options', t => {
+  const talk = ['send', 'question.md', '--talk']
+  for (const args of [talk, [...talk, '--repo', '/work', '--base', 'main'], [...talk, '--repo', '/work', '--head', 'main'], [...talk, '--repo', '/work', '--after', canonical],
+    ['send', 'brief.md', '--repo', '/work'], ['send', 'brief.md', '--base', 'main', '--head', 'side'], ['wait', canonical, '--talk', '--repo', '/work'], ['targets', '--repo', '/work']]) {
+    const result = cli(t, ...args)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', USAGE], args.join(' '))
+  }
+})
 
 test('wait rejects a malformed relay id before reading a record', t => {
   const result = cli(t, 'wait', 'relay-123')

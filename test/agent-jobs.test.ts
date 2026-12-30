@@ -113,6 +113,8 @@ test('send hands a pi or omp session only the job id and session, and the record
     const record = JSON.parse(readFileSync(path, 'utf8')) as { transport: string; target: string; message: string; delivery: string }
     assert.deepEqual({ transport: record.transport, target: record.target, delivery: record.delivery }, { transport: agent, target: `${agent}:${SESSION}`, delivery: 'sent' })
     assert.ok(record.message.includes(`This is job ${id}.`), record.message)
+    // Neither has the tool, and tell reaches no pi or omp job.
+    assert.equal(record.message.includes('message_claude'), false)
   }
 })
 
@@ -167,7 +169,7 @@ const rows: Row[] = [
   },
   {
     name: 'ended completed is reported as recorded, even with its owner gone', agent: 'pi', record: { state: 'ended', status: 'completed', finalMessage: 'Did it.', error: null }, owner: gone,
-    expect: id => ended(id, ['Outcome: completed', 'Final answer:\nDid it.']),
+    expect: id => ended(id, ['Outcome: completed', 'Final answer:\n> Did it.']),
   },
   {
     name: 'ended failed carries the provider error', agent: 'pi', record: { state: 'ended', status: 'failed', finalMessage: null, error: 'OAuth refresh failed for anthropic' }, owner: { kind: 'answering', status: 'idle', job: null },
@@ -175,11 +177,11 @@ const rows: Row[] = [
   },
   {
     name: 'ended merged into the person\'s run is failed with the merged error', agent: 'omp', record: { state: 'ended', status: 'completed', merged: true, finalMessage: 'ok', error: null }, owner: { kind: 'answering', status: 'idle', job: null },
-    expect: id => ended(id, ['Outcome: failed', `Error: ${MERGED}`, 'Final answer:\nok']),
+    expect: id => ended(id, ['Outcome: failed', `Error: ${MERGED}`, 'Final answer:\n> ok']),
   },
   {
     name: 'ended with the person typing during the run says so and keeps the outcome', agent: 'omp', record: { state: 'ended', status: 'completed', userIntervened: true, finalMessage: 'Did it.', error: null }, owner: gone,
-    expect: id => ended(id, ['Outcome: completed', 'Person typed into the session during the run: yes', 'Final answer:\nDid it.']),
+    expect: id => ended(id, ['Outcome: completed', 'Person typed into the session during the run: yes', 'Final answer:\n> Did it.']),
   },
   {
     name: 'a missing record is lost after three polls', agent: 'pi', record: null, owner: gone, timeout: '5',

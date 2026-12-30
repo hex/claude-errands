@@ -1,10 +1,23 @@
 // ABOUTME: The two operations that differ per coding agent: deliver a job's text to a live session,
 // ABOUTME: and report what state that job's turn is in. Everything else in claude-errands is agent-agnostic.
 import type { AccessDecision, DecideAccess, JobSettings, SandboxPolicy } from './access.ts'
+import type { TalkJob } from './job.ts'
 
 export type SettingsChange =
   | { kind: 'unchanged'; reason: string }
   | { kind: 'widened'; prior: JobSettings; applied: JobSettings }
+
+// Only Codex can run a talk. Both operations return the settings recorded for the job.
+export type TalkTransport = {
+  // The CLI saves the sending record first. Codex journals the narrowing, queues the job, records delivery and
+  // restores as soon as its turn starts. A start timeout cancels a parked copy. Refusal and unknown delivery
+  // throw with the job id. Unknown delivery leaves the narrowing in place.
+  sendTalk(job: TalkJob): Promise<TalkJob['settings']>
+  // A check cancels a parked copy and refuses the talk. Abandon also accepts absence from queue then turns.
+  // Only a second abandon (finalAttempt) may drop a failed restore, once no queued copy can still start.
+  // Unconfirmed deletion on abandon throws even when the thread needed no settings change.
+  restoreTalk(job: TalkJob, mode: 'check' | 'abandon' | 'finalAttempt'): Promise<TalkJob['settings']>
+}
 
 export type SendAccess = {
   // How the job's settings follow Claude's permission mode, or why the job runs under the thread's own settings.
@@ -55,7 +68,7 @@ export class TargetClosedError extends Error {
   }
 }
 
-// The session answered that it did not take the job, so nothing was queued.
+// No turn will run the job. A talk may have been queued and removed before starting.
 export class SendRefusedError extends Error {}
 
 export type Transport = {

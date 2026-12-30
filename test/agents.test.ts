@@ -169,6 +169,8 @@ test("nearby --session counts the session's open jobs to each idle session and n
   // Queued by a Claude process of the same session that this command does not run under: only that process's drain sends it.
   jobRecord(s, 9, { target: 'pi:beta', delivery: 'queued', claudePid: OTHER_CLAUDE_PID })
   jobRecord(s, 10, { target: 'pi:delta', delivery: 'sent' })
+  // Only a Codex session gets a talk. nearby reads the same fields of its record, and no Codex session is listed here.
+  const gammaTalk = jobRecord(s, 12, { kind: 'talk', target: 'pi:gamma', delivery: 'sent' })
   // Queued by the Claude process this command runs under, from another of its sessions: drain sends it, so it counts.
   const betaNewest = jobRecord(s, 11, { target: 'pi:beta', delivery: 'queued', sessionId: OTHER_CLAUDE_SESSION })
   const result = await cli(s, 'nearby', s.work, '--session', CLAUDE_SESSION)
@@ -179,7 +181,7 @@ test("nearby --session counts the session's open jobs to each idle session and n
       { ...listed('pi:alpha', s.work, '.'), jobs: { open: 3, last: alphaNewest } },
       { ...listed('pi:beta', join(s.work, 'sub'), 'sub'), jobs: { open: 2, last: betaNewest } },
       { ...listed('pi:delta', s.work, '.'), status: 'working', turnStartedAt: '2026-11-10T13:00:00.000Z', jobs: null },
-      { ...listed('pi:gamma', s.work, '.'), jobs: NO_JOBS },
+      { ...listed('pi:gamma', s.work, '.'), jobs: { open: 1, last: gammaTalk } },
     ],
     failed: [],
   })

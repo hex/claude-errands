@@ -7,7 +7,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Job } from '../src/job.ts'
-import { captureOutcome, classify } from '../src/outcome.ts'
+import { captureOutcome, captureTalkOutcome, classify, withUnanswered } from '../src/outcome.ts'
+
+test('a completed talk with an unanswered question stays blocked without a worktree report', () => {
+  const { capturedAt, ...outcome } = withUnanswered(captureTalkOutcome({
+    kind: 'ended', status: 'completed', finalMessage: 'Which branch?', error: null, resumedAfterRestart: true,
+  }), ['m2'])
+  assert.deepEqual(outcome, { kind: 'blocked', finalMessage: 'Which branch?', error: null, changes: null, resumedAfterRestart: true, blockedMessages: ['m2'] })
+})
 
 test('a completed turn stays completed when the agent asks a question', () => {
   assert.equal(classify({ kind: 'ended', status: 'completed', finalMessage: 'Which file?', error: null }), 'completed')
@@ -33,9 +40,9 @@ const createJob = (): Job => {
   }
 }
 const completedTurn = { kind: 'ended', status: 'completed', finalMessage: 'Made it.', error: null } as const
-test('a create job whose worktree was never made ends no-worktree, with no change report', () => {
+test('a create job whose worktree was never made ends no-worktree, with no change report, also when its agent waits for an answer', () => {
   const job = createJob()
-  const { capturedAt: _, ...outcome } = captureOutcome(job, completedTurn)
+  const { capturedAt: _, ...outcome } = withUnanswered(captureOutcome(job, completedTurn), ['m1'])
   assert.deepEqual(outcome, { kind: 'no-worktree', finalMessage: 'Made it.', error: `worktree ${job.worktree} does not exist`, changes: null })
 })
 test('a create job whose turn failed without making the worktree ends failed, with the turn error and the missing worktree', () => {

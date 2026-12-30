@@ -1,6 +1,6 @@
 ---
 name: brief
-description: Use when writing a brief to send with claude-errands. The template gives the required headings. The allow-list keeps your changes and the agent's changes apart.
+description: Use when writing a brief to send with claude-errands, or the file for a talk about a split or a review. The template gives the required headings. The allow-list keeps your changes and the agent's changes apart.
 ---
 
 # Writing a brief
@@ -48,6 +48,23 @@ The worktree the agent creates starts with only tracked files, so it lacks gitig
 ## Allowed paths
 
 The allow-list keeps your changes and the agent's changes apart. List every path the agent may change as a glob (`src/relay/**`). Keep the list disjoint from the paths you edit yourself during the job. When the job ends, claude-errands reports every path the agent changed outside the list.
+
+## A part that changes hands
+
+When the agent takes over a part that you or another agent owned, write its brief after it has accepted the offer (see "Handing a part over" in the `send` skill). In `Work`, name the offer, the full commit id it starts from and the work left. List the part's paths under `Allowed paths`: the accepted offer does not add them to an open job.
+
+## A file for a talk
+
+`send --talk` takes free text and rejects only an empty file. None of the headings above apply. Use one file per task, outside the repository, and keep the answers, the user's decision, the review verdicts and any handoffs in it.
+
+For a split, write:
+
+- the whole task in the user's words, with its constraints;
+- each part with its owner, its paths, its worktree and branch, and its rough size. No two parts share a path;
+- what can run at once, what must wait, the check for each part, and the merge order;
+- what you are unsure of and want the agent to decide or challenge.
+
+For a review, write what the commits must do, where the brief or spec for them is, which checks you ran and what they printed, and where a mistake is most likely. The commits themselves go in `--base` and `--head`.
 
 ## Rules that have worked
 

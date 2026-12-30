@@ -4,6 +4,31 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.7
+
+### Added
+- Codex can send Claude a message during a job. The plugin has a Codex manifest now, with an MCP server that gives the agent one tool, `message_claude`, and a skill of its own. `wait` looks for messages every second, prints them as the agent's words and ends, which wakes Claude. `wait <job id> --seen <message id>` acknowledges them and goes on, and a message comes back until then. The job's message tells a Codex agent when to use the tool. See "Messages during a job" in `docs/REFERENCE.md`.
+- `tell <job id> <text>` sends a Codex job's agent a message into its running turn. `--answers <message ids>` names the agent's messages it answers. `--follow-up` gives it the message as a new job once the job has ended, in the same thread, worktree and branch, under the same brief.
+- The outcome `blocked`: the turn completed while a message the agent marked as blocked has no answer. The job queued behind it does not go out.
+- Codex has a say in the split. Press the button with a task, or run `/claude-errands:work-with-codex` with one, and Claude shares the task and its proposed split with the open Codex sessions. They answer read-only, for two rounds at most. Then Claude shows you the split and asks you about it. Where they still disagree, you read each side's own words. Nobody builds anything until you approve the split. In an ordinary prompt Claude still asks before it shares anything, and with an empty draft it shares nothing until you have picked a task.
+- `send <file> --talk --repo <path>` sends a Codex session a talk: a turn with a read-only sandbox and no network, on free text instead of a brief. With `--base <commit> --head <commit>` it asks for a review of exactly those commits. The thread gets its own settings back as soon as the turn has started. When the turn has not started after 5 seconds, `send` tries to take the talk out of the queue again. If it cannot confirm that, the talk stays open and `wait` checks it. `wait`, `tell`, `tell --follow-up` and `abandon` work on a talk. See "Talks" in `docs/REFERENCE.md`, with what read-only does not cover.
+- Before a merge, Claude reviews the agent's exact commits and Codex reviews Claude's. A verdict holds only for the commit it names, and Claude merges by that commit id.
+- A part can move between Claude and an agent during the work. The one who has it keeps it until the other has accepted the offer.
+
+### Changed
+- The footer button reads **↗ Discuss with Codex** while a Codex session is open, also beside pi and omp ones, because a press shares the task with Codex. With only pi or omp sessions open it reads **↗ Hand off**.
+- The line Claude reads after an edit beside an idle session asks only for a part that an approved split has left. It no longer pushes Claude to find a next part.
+- Codex loads its own skill from the plugin and no longer the two skills written for Claude.
+- `scripts/release.sh` keeps the version of the Codex manifest with the other two.
+- The tested Codex version is codex-cli 0.180.0.
+
+### Fixed
+- Each line of the final answer that `wait` prints starts with `>`, and its escape sequences and other control characters except tabs are left out. A line of an answer could pass for a line of the report, such as `Outside allow-list:`. The job record keeps the answer as the agent gave it.
+- `send` accepts a worktree that holds an uncommitted link to a folder or a nested Git repository. Both failed with `fatal: Unable to hash`.
+- The change report compares a link by its own text, not by what it points to. It missed a link pointed at another file with the same content and any change to a broken link, and it listed an untouched link as changed after an edit of its target. A job that is open while you update the plugin can list a link as changed once.
+- The plugin ships `ws` 8.23.4 instead of 8.22.0. The old version had denial-of-service bugs, such as [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr), where a hostile peer fills the memory. The plugin uses `ws` only to talk to your own Codex daemon over a local Unix socket.
+- `send`, `wait` and `drain` work on a Codex thread whose history is larger than 100 MiB. They read the thread's newest turns one at a time, not the whole thread. A single turn over 100 MiB still fails.
+
 ## 2026.12.6
 
 ### Added

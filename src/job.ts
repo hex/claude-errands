@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
-import type { JobMode, SandboxPolicy } from './access.ts'
+import type { JobMode, JobSettings, SandboxPolicy, ThreadSettings } from './access.ts'
 import type { Workspace } from './brief.ts'
 import { branchesAhead, captureBaseline, type Baseline, type ChangeReport } from './changes.ts'
 import { git, gitResult } from './git.ts'
@@ -13,12 +13,13 @@ import type { SettingsChange } from './transport.ts'
 import type { OutcomeKind } from './outcome.ts'
 
 // queued: send --after recorded the job to go out once the job before it ends; nothing has been sent, and a queued job
-// settled before it was sent keeps it. refused: send gave up before thread/queue/add was called, so the thread never had the job.
+// settled before it was sent keeps it. refused: no turn can run this job, including a talk removed from the queue before it started.
 export type Delivery = 'queued' | 'sending' | 'sent' | 'unknown' | 'refused'
 export type SentDelivery = Exclude<Delivery, 'queued'>
 // userIntervened: present when the person typed into a pi or omp session during the job's run.
 // resumedAfterRestart: present when a Codex daemon restart interrupted the job's turn and Codex continued it in another.
-export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | null; error: string | null; changes: ChangeReport | null; capturedAt: string; userIntervened?: true; resumedAfterRestart?: true }
+// blockedMessages: present when kind is blocked, the ids of the messages the agent still waits for an answer to.
+export type Outcome = { kind: OutcomeKind | 'abandoned'; finalMessage: string | null; error: string | null; changes: ChangeReport | null; capturedAt: string; userIntervened?: true; resumedAfterRestart?: true; blockedMessages?: string[] }
 // Records through 2026.12.1 can also hold the agent's answer classification.
 export type StoredOutcome = Omit<Outcome, 'kind'> & { kind: Outcome['kind'] | 'done' | 'question' | 'declined' | 'unclassified' }
 // message: the exact text the agent is sent. A pi or omp session reads it from this record, never from its socket.
@@ -49,10 +50,45 @@ export type RecordedSettings = Extract<SettingsChange, { kind: 'unchanged' }>
 export const needsRestore = (settings: RecordedSettings | undefined): settings is PendingSettings =>
   settings?.kind === 'widened' && settings.restoredAt === null && settings.droppedAt === undefined
 
+export type PendingTalkSettings = Extract<NarrowedSettings, { restoredAt: null; droppedAt?: never }>
+export const needsTalkRestore = (settings: TalkJob['settings']): settings is PendingTalkSettings =>
+  settings.kind === 'narrowed' && settings.restoredAt === null && settings.droppedAt === undefined
+
 export type WrittenJob = Job & { settings: RecordedSettings }
 // A job send ran for, as stored. Records written before queued jobs existed are all of this kind.
 export type SentJob = Omit<Job, 'outcome'> & { outcome: StoredOutcome | null; settings?: RecordedSettings }
 export type StoredJob = SentJob | QueuedJob
+
+// A review names full commit ids in repo. A follow-up keeps the same purpose, even if a branch has moved.
+export type TalkPurpose =
+  | { kind: 'proposal'; repo: string }
+  | { kind: 'review'; repo: string; base: string; head: string }
+
+export type TalkOutcome = Omit<Outcome, 'kind' | 'changes' | 'userIntervened'> & {
+  kind: Exclude<Outcome['kind'], 'no-worktree'>
+  changes: null
+}
+
+// Journaled before changing the thread. Only abandon can drop a restore after its last attempt fails.
+export type NarrowedSettings = {
+  kind: 'narrowed'
+  prior: ThreadSettings
+  applied: { sandbox: { type: 'readOnly'; networkAccess: false }; approvalPolicy: 'never'; approvalsReviewer: JobSettings['approvalsReviewer'] }
+} & (
+  | { restoredAt: null; pending?: string; droppedAt?: never; beforeQueue?: true; deleted?: true; mismatch?: { expected: ThreadSettings; received: ThreadSettings } }
+  | { restoredAt: string; pending?: never; droppedAt?: never }
+  | { restoredAt: null; pending?: never; droppedAt: string; dropReason: string }
+)
+
+export type TalkJob = Pick<Job, 'id' | 'target' | 'sessionId' | 'message' | 'briefPath' | 'briefCopy' | 'sentAt' | 'delivery'> & {
+  kind: 'talk'
+  purpose: TalkPurpose
+  transport: 'codex'
+  // Unchanged before the settings check, after a refusal without a change, or when the thread already runs
+  // read-only with network off, approval policy never and no active profile.
+  settings: Extract<SettingsChange, { kind: 'unchanged' }> | NarrowedSettings
+  outcome: TalkOutcome | null
+}
 
 export const stateDir = (): string => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'claude-errands')
 const jobsDir = (): string => join(stateDir(), 'jobs')
@@ -60,8 +96,15 @@ const jobsDir = (): string => join(stateDir(), 'jobs')
 const queueDir = (): string => join(stateDir(), 'queue')
 const targetsDir = (): string => join(stateDir(), 'targets')
 
+const jobIdPattern = /^(?:errand|relay)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+
+// Refuses an id from outside, such as a path, before it names a file.
+export const requireJobId = (id: string): void => {
+  if (!jobIdPattern.test(id)) throw new Error(`invalid job id ${JSON.stringify(id)}. Expected errand-<uuid> or relay-<uuid> with lowercase hexadecimal digits in 8-4-4-4-12 form.`)
+}
+
 // Mode 600: a job record holds the message a pi or omp session runs, so only this user may read or replace it.
-const writeAtomically = (path: string, text: string): void => {
+export const writeAtomically = (path: string, text: string): void => {
   const temp = `${path}.${process.pid}-${randomUUID()}.partial`
   writeFileSync(temp, text, { mode: 0o600, flag: 'wx' })
   try {
@@ -73,12 +116,13 @@ const writeAtomically = (path: string, text: string): void => {
   }
 }
 
-const writeRecord = (job: StoredJob): void => {
+const writeRecord = (job: StoredJob | TalkJob): void => {
   mkdirSync(jobsDir(), { recursive: true })
   writeAtomically(join(jobsDir(), `${job.id}.json`), `${JSON.stringify(job, null, 2)}\n`)
 }
 
 export const saveJob: (job: WrittenJob) => void = writeRecord
+export const saveTalk: (job: TalkJob) => void = writeRecord
 
 // The record comes first: a queue entry always has one.
 export const saveQueuedJob = (job: QueuedJob): void => {
@@ -107,13 +151,19 @@ const holding = <T>(lock: { acquire: () => Iterable<number>; release: () => void
   }
 }
 
-const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undefined): boolean =>
-  holding(directoryLock('job', id, id, 5), () => {
-    const changed = change(loadJob(id))
+// Everything written for one job, its record and its agent's messages, is read and written under this lock. run must not take
+// the lock again, as updateJob does.
+export const withJobLock = <T>(id: string, run: () => T): T => holding(directoryLock('job', id, id, 5), run)
+
+const updateRecord = <T extends StoredJob | TalkJob>(id: string, load: (id: string) => T, change: (current: T) => T | undefined): boolean =>
+  withJobLock(id, () => {
+    const changed = change(load(id))
     if (!changed) return false
     writeRecord(changed)
     return true
   })
+
+const updateJob = (id: string, change: (current: StoredJob) => StoredJob | undefined): boolean => updateRecord(id, loadJob, change)
 
 // The loaded record of one Claude process is read and then removed or replaced under this lock, so of two runs for that
 // process neither acts on a record the other is replacing.
@@ -142,14 +192,55 @@ export const recordDelivery = (id: string, delivery: 'sent' | 'unknown'): void =
 export const recordUnknownIfSending = (id: string): boolean =>
   updateSentJob(id, current => current.delivery === 'sending' && current.outcome === null ? { ...current, delivery: 'unknown' } : undefined)
 
-export const loadJob = (id: string): StoredJob => {
+export const loadRecord = (id: string): StoredJob | TalkJob => {
   const path = join(jobsDir(), `${id}.json`)
   if (!existsSync(path)) throw new Error(`no job record ${id} in ${jobsDir()}`)
-  // The job store owns these files. StoredJob covers every outcome it can read.
-  const job = JSON.parse(readFileSync(path, 'utf8')) as StoredJob
+  // The job store owns these files. Builds written before talks have no kind.
+  const job = JSON.parse(readFileSync(path, 'utf8')) as StoredJob | TalkJob
   if (job.id !== id) throw new Error(`thread ${job.target} job ${id} has stored id ${JSON.stringify(job.id)}`)
   return job
 }
+
+export const isTalk = (job: StoredJob | TalkJob): job is TalkJob => 'kind' in job && job.kind === 'talk'
+
+export const loadJob = (id: string): StoredJob => {
+  const job = loadRecord(id)
+  if (isTalk(job)) throw new Error(`job ${id} is a talk, not a build`)
+  return job
+}
+
+export const loadTalk = (id: string): TalkJob => {
+  const job = loadRecord(id)
+  if (!isTalk(job)) throw new Error(`job ${id} is a build, not a talk`)
+  return job
+}
+
+export const recordTalkSettings = (id: string, settings: TalkJob['settings']): void => {
+  updateRecord(id, loadTalk, current => ({ ...current, settings }))
+}
+
+// Clearing beforeQueue and testing for abandonment share the outcome writer's lock.
+export const beginTalkDelivery = (id: string): boolean =>
+  updateRecord(id, loadTalk, current => {
+    if (current.outcome !== null || current.delivery !== 'sending') return undefined
+    const { settings } = current
+    if (settings.kind === 'unchanged') return current
+    if (!needsTalkRestore(settings) || !settings.beforeQueue) {
+      throw new Error(`talk ${id} is not awaiting delivery`)
+    }
+    const { beforeQueue, ...pending } = settings
+    return { ...current, settings: pending }
+  })
+
+export const recordTalkDelivery = (id: string, delivery: 'sent' | 'unknown'): void => {
+  updateRecord(id, loadTalk, current => current.outcome === null ? { ...current, delivery } : undefined)
+}
+
+export const settleTalk = (id: string, outcome: TalkOutcome | (() => TalkOutcome), deliveryIfSending: SentDelivery): boolean =>
+  updateRecord(id, loadTalk, current => {
+    if (current.outcome !== null) return undefined
+    return { ...current, delivery: current.delivery === 'sending' || deliveryIfSending === 'refused' ? deliveryIfSending : current.delivery, outcome: typeof outcome === 'function' ? outcome() : outcome }
+  })
 
 export const loadSentJob = (id: string): SentJob => {
   const job = loadJob(id)
@@ -166,11 +257,17 @@ export const recordSettings = (id: string, edit: RecordedSettings | SettingsEdit
   })
 }
 
-export const storedJobs = (): StoredJob[] => {
+export const storedRecords = (): (StoredJob | TalkJob)[] => {
   if (!existsSync(jobsDir())) return []
   return readdirSync(jobsDir()).filter(name => name.endsWith('.json'))
-    .map(name => loadJob(name.slice(0, -'.json'.length)))
+    .map(name => loadRecord(name.slice(0, -'.json'.length)))
 }
+
+export const storedJobs = (): StoredJob[] => storedRecords().filter((job): job is StoredJob => !isTalk(job))
+export const storedTalks = (): TalkJob[] => storedRecords().filter(isTalk)
+export const pendingTalks = (target?: string): TalkJob[] =>
+  storedTalks().filter(({ target: thread, settings }) => (target === undefined || thread === target)
+    && needsTalkRestore(settings))
 
 export const pendingSettings = (target?: string): SentJob[] =>
   storedJobs().filter((job): job is SentJob => job.delivery !== 'queued' && job.transport === 'codex'
@@ -282,10 +379,11 @@ export const rememberedTarget = (sessionId: string): string | undefined => {
 
 // A job's outcome is written once. Returns false, and leaves the record alone, when one is already stored.
 // A job still marked sending takes deliveryIfSending: a turn that ended proves it arrived, a refusal proves it did not, and an abandon proves neither.
-export const settleJob = (id: string, outcome: Outcome, deliveryIfSending: SentDelivery): boolean =>
+// outcome: a function gives it under the job's lock, for one that depends on what else is stored for the job.
+export const settleJob = (id: string, outcome: Outcome | (() => Outcome), deliveryIfSending: SentDelivery): boolean =>
   updateSentJob(id, current => {
     if (current.outcome !== null) return undefined
-    return { ...current, delivery: current.delivery === 'sending' ? deliveryIfSending : current.delivery, outcome }
+    return { ...current, delivery: current.delivery === 'sending' ? deliveryIfSending : current.delivery, outcome: typeof outcome === 'function' ? outcome() : outcome }
   })
 
 // Settles a job only while it waits in the queue, then removes its entry. False when it was sent or settled first.

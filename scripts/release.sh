@@ -1,5 +1,5 @@
 #!/bin/bash
-# ABOUTME: Bumps the plugin version in plugin.json and package.json, commits, and tags the release.
+# ABOUTME: Bumps the plugin version in the Claude Code and Codex manifests and package.json, commits, and tags the release.
 # ABOUTME: Refuses a pre-staged index, a red unit suite, or a type check failure.
 
 set -euo pipefail
@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
 PLUGIN_JSON=".claude-plugin/plugin.json"
+CODEX_JSON=".codex-plugin/plugin.json"
 PACKAGE_JSON="package.json"
 
 # The version-bump commit carries the whole index, so an unrelated staged change would be swept into it.
@@ -24,11 +25,13 @@ if ! npm test || ! npm run check; then
 fi
 
 CURRENT_VERSION=$(jq -r '.version' "$PLUGIN_JSON")
-PACKAGE_VERSION=$(jq -r '.version' "$PACKAGE_JSON")
-if [[ "$CURRENT_VERSION" != "$PACKAGE_VERSION" ]]; then
-    echo "Error: $PLUGIN_JSON says $CURRENT_VERSION but $PACKAGE_JSON says $PACKAGE_VERSION." >&2
-    exit 1
-fi
+for file in "$CODEX_JSON" "$PACKAGE_JSON"; do
+    FILE_VERSION=$(jq -r '.version' "$file")
+    if [[ "$CURRENT_VERSION" != "$FILE_VERSION" ]]; then
+        echo "Error: $PLUGIN_JSON says $CURRENT_VERSION but $file says $FILE_VERSION." >&2
+        exit 1
+    fi
+done
 echo "Current version: $CURRENT_VERSION"
 
 # YYYY.M.BUILD: BUILD resets to 1 when the month rolls over.
@@ -43,7 +46,7 @@ fi
 echo "New version: $NEW_VERSION"
 
 # A one-line replacement keeps each file's own formatting.
-for file in "$PLUGIN_JSON" "$PACKAGE_JSON"; do
+for file in "$PLUGIN_JSON" "$CODEX_JSON" "$PACKAGE_JSON"; do
     sed -i '' "s/\"version\": \"${CURRENT_VERSION}\"/\"version\": \"${NEW_VERSION}\"/" "$file"
     if [[ "$(jq -r '.version' "$file")" != "$NEW_VERSION" ]]; then
         echo "Error: could not set the version in $file." >&2
@@ -51,7 +54,7 @@ for file in "$PLUGIN_JSON" "$PACKAGE_JSON"; do
     fi
 done
 
-git add "$PLUGIN_JSON" "$PACKAGE_JSON"
+git add "$PLUGIN_JSON" "$CODEX_JSON" "$PACKAGE_JSON"
 git commit -m "Bump version to ${NEW_VERSION}"
 git tag "v${NEW_VERSION}"
 
