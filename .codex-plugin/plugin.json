@@ -1,7 +1,7 @@
 {
   "name": "claude-errands",
-  "version": "2026.12.9",
-  "description": "Talk to Claude while you work on a job it handed you with claude-errands.",
+  "version": "2026.12.10",
+  "description": "Message Claude from Codex, with or without a claude-errands job, and commit the work of such a job.",
   "author": {
     "name": "hex",
     "url": "https://github.com/hex"

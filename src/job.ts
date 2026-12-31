@@ -71,10 +71,12 @@ export type WrittenJob = Job & { settings: RecordedSettings }
 export type SentJob = Omit<Job, 'outcome'> & { outcome: StoredOutcome | null; settings?: RecordedSettings }
 export type StoredJob = SentJob | QueuedJob
 
-// A review names full commit ids in repo. A follow-up keeps the same purpose, even if a branch has moved.
+// A review names full commit ids in repo. An answer is to a message Codex sent from its own pane, in a turn no job started. A
+// follow-up keeps the same purpose, even if a branch has moved.
 export type TalkPurpose =
   | { kind: 'proposal'; repo: string }
   | { kind: 'review'; repo: string; base: string; head: string }
+  | { kind: 'answer'; repo: string }
 
 export type TalkOutcome = Omit<Outcome, 'kind' | 'changes' | 'userIntervened' | 'gitSetupChanges'> & {
   kind: Exclude<Outcome['kind'], 'no-worktree'>

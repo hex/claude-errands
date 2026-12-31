@@ -4,6 +4,16 @@ This file lists the notable changes to claude-errands. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 `YYYY.M.BUILD` versions, where `BUILD` starts again at 1 each month.
 
+## 2026.12.10
+
+### Added
+- Codex can message Claude from its own pane, without a job. It does so when you ask, and also when it finds that a result, a question or a change affects Claude's work in that folder. The message goes to the Claude Code open in Codex's folder or in the nearest folder above it, and with more than one open there Codex asks you which. It enters Claude's conversation without you, quoted as Codex's words: it starts a turn when Claude is idle, and enters the running turn when Claude is busy. Each message uses tokens, and nothing limits how many Codex sends. No setting turns only these messages off: to stop them, disable the plugin in Claude Code. To get it, update the plugin in Claude Code. Then run `git pull` in the clone you installed the Codex plugin from and `codex plugin add claude-errands@claude-errands-local`, and start a new Codex session. See "A message with no job" in `docs/REFERENCE.md`.
+- `send --answer` sends Claude's answer to such a message as a read-only talk, which Codex reads as an answer and not as a proposal. It waits until Codex's running turn has ended, and gives up if Codex is still busy after `--timeout` minutes (default 110). A later `send` without `--target` still goes to the session it would have gone to before the answer.
+
+### Changed
+- Claude may answer such a message without asking you, from what it knows about the folder. The answer goes to Codex as a read-only talk. Claude still asks you before it hands over work, agrees to a split, takes on work Codex proposes or shares anything more. Before this, Claude shared nothing in an ordinary prompt until you agreed.
+- While Claude Code is open in a terminal, the plugin keeps one `node` process running, also when no Codex session is open. It looks for Codex's messages once a second and ends with Claude Code.
+
 ## 2026.12.9
 
 ### Added

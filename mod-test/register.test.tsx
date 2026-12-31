@@ -1,9 +1,10 @@
 // ABOUTME: Tests the claude-errands mod through the plugin test kit: the agents line in the prompt footer, nothing above the prompt,
 // ABOUTME: /claude-errands:work-with-codex, the approval notifications, Claude's note and the reminder after an edit, for each answer
-// ABOUTME: `cli.ts nearby` can give, and how Claude and the footer learn of the queued jobs `cli.ts drain` stopped.
+// ABOUTME: `cli.ts nearby` can give, how Claude and the footer learn of the queued jobs `cli.ts drain` stopped, and how a message from
+// ABOUTME: a Codex pane reaches Claude through `cli.ts listen`.
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, Mounted } from 'claude-code/testing'
-import type { On, ProcessRunResult, PromptComposeInput, PromptComposeSection, RenderElement, SessionMessage, ToolCallResult, UiNotifyResult } from 'claude-code'
+import type { On, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnResult, PromptComposeInput, PromptComposeSection, RenderElement, SessionMessage, ToolCallResult, UiNotifyResult } from 'claude-code'
 import type { StoppedJob } from '../types'
 
 const ROOT = '/work/app'
@@ -80,6 +81,15 @@ const REFUSED = exited(1, '', 'claude-errands: the Codex daemon refused the conn
 // How Claude's file tools answer beneath the mod: the tool's result and its text, and a line a PostToolUse hook adds after them.
 const TOOL_ANSWER = { result: { edited: true }, text: 'The file was updated.', context: ['PostToolUse: the file was formatted.'] }
 
+// One child of $.process.spawn, held open until the test ends it: say gives the mod a piece of its output.
+type HeldChild = {
+  argv: readonly string[]
+  cwd: string | undefined
+  say: (text: string, stream?: ProcessSpawnChunk['stream']) => void
+  end: (result: ProcessSpawnResult) => void
+  failToStart: (reason: string) => void
+}
+
 // Claude's Edit of path, in the main conversation or in the subagent agentId.
 function editOf(path: string, agentId?: string) {
   return { tool: 'Edit' as const, file_path: path, old_string: 'parse(', new_string: 'parseAll(', ...(agentId === undefined ? {} : { agentId }) }
@@ -89,9 +99,10 @@ function editOf(path: string, agentId?: string) {
 // from the folder the session started in; now is where the clock starts; notified is how each native
 // notification is answered; drained answers the drains that follow the checks, each one past them holding no job.
 // runs and runCwds are the checks', drains and drainCwds the drains', loads and loadCwds the records of the loaded copy, which loaded
-// answers. contextAfter and contextAfterEdit read what
-// Claude is handed after a file tool's own answer.
-async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, shellCwd = ROOT, now = 0, notified = SENT, drained = [] as Answer[], loaded = exited(0, '') as Answer, duringPrompt = undefined as (() => Promise<void>) | undefined } = {}) {
+// answers. children are the children the mod spawned: each ends at once with exit code 0, or with isListening stays open for the test to
+// script. heards are the runs of cli.ts heard, which heardAnswers answers, each one past them exiting 0. contextAfter and
+// contextAfterEdit read what Claude is handed after a file tool's own answer.
+async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, shellCwd = ROOT, now = 0, notified = SENT, drained = [] as Answer[], loaded = exited(0, '') as Answer, duringPrompt = undefined as (() => Promise<void>) | undefined, isListening = false, heardAnswers = [] as (Answer | Promise<Answer>)[], isInteractive = true } = {}) {
   const clock = mock.clock(on, { now })
   const runs: (readonly string[])[] = []
   const runCwds: (string | undefined)[] = []
@@ -101,11 +112,45 @@ async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, s
   const loads: (readonly string[])[] = []
   const loadCwds: (string | undefined)[] = []
   const loadTimeouts: (number | undefined)[] = []
+  const children: HeldChild[] = []
+  const heards: { argv: readonly string[]; cwd: string | undefined }[] = []
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: shellCwd }))
   on('session.root', () => ({ value: ROOT }))
   on('session.id', () => ({ value: CLAUDE_SESSION }))
+  on('process.spawn', async function* (_$, e) {
+    const pieces: ProcessSpawnChunk[] = []
+    let answer: { value: ProcessSpawnResult } | { deny: string } | null = isListening ? null : { value: { code: 0, signal: null } }
+    let wake = () => {}
+    children.push({
+      argv: e.argv,
+      cwd: e.cwd,
+      say: (text, stream = 'stdout') => {
+        pieces.push({ stream, text })
+        wake()
+      },
+      end: result => {
+        answer = { value: result }
+        wake()
+      },
+      failToStart: reason => {
+        answer = { deny: reason }
+        wake()
+      },
+    })
+    for (;;) {
+      const piece = pieces.shift()
+      if (piece !== undefined) yield piece
+      else if (answer !== null) return answer
+      else await new Promise<void>(resolve => (wake = resolve))
+    }
+  })
   on('process.run', async (_$, e) => {
+    if (e.argv[2] === 'heard') {
+      heards.push({ argv: e.argv, cwd: e.init?.cwd })
+      const answer = (await heardAnswers.shift()) ?? exited(0, '')
+      return 'deny' in answer ? answer : { value: answer }
+    }
     if (e.argv[2] === 'loaded') {
       loads.push(e.argv)
       loadCwds.push(e.init?.cwd)
@@ -187,9 +232,9 @@ async function startSession($: Engine, on: On, answers: Answer[], { runMs = 0, s
   }
   const contextAfterEdit = (path: string, agentId?: string) => contextAfter(path, () => $.tool.call(editOf(path, agentId)))
   // A plugin reload starts the session again from wherever the shell stands.
-  await $.session.start({ cwd: shellCwd, surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: shellCwd, surface: 'terminal', isInteractive })
   await clock.settle()
-  return { clock, runs, runCwds, runTimeouts, drains, drainCwds, loads, loadCwds, loadTimeouts, submitted, notifications, toasts, logs, contextAfter, contextAfterEdit, dropNextPrompt: (reason: string) => (dropReason = reason), failNextPrompt: (message: string) => (failure = message) }
+  return { clock, children, heards, runs, runCwds, runTimeouts, drains, drainCwds, loads, loadCwds, loadTimeouts, submitted, notifications, toasts, logs, contextAfter, contextAfterEdit, dropNextPrompt: (reason: string) => (dropReason = reason), failNextPrompt: (message: string) => (failure = message) }
 }
 
 // What Claude is handed, beside the person's next prompt, about Codex sessions.
@@ -204,7 +249,7 @@ const NOTE_LEAD = 'Live agent sessions are open inside your working directory:'
 // The lines of Claude's note after the sessions it names.
 const NOTE_RULES = [
   'The person keeps these sessions open so you and the agents can split the work.',
-  'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here. Share nothing of the task with a session, not even in a talk, until the person has agreed to it.',
+  'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here. Share nothing of the task with a session, not even in a talk, until the person has agreed to it. One exception: when Codex sends you a message on its own, you may answer what it asked without asking the person.',
   'Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.',
   'Write a brief for each part of an agent with the claude-errands:brief skill and send it with the claude-errands:send skill. Give each agent all of its parts at the split: send the first with --target <target id>, the id as listed above, and queue the rest behind it with send <brief> --after <previous job id>.',
   'Choosing the split approves its briefs and reviews. Show the person each brief and send it in the same turn without asking again.',
@@ -1722,3 +1767,173 @@ for (const [how, stdout, reason] of BROKEN_REPORTS) {
     expect(await contextAfter('REPL', () => $.tool.call(SCRIPT))).toEqual([])
   })
 }
+
+const LISTENER = '4242-1760950800'
+const READER = 5151
+
+// The line cli.ts listen prints for one message.
+function messageLine(id: string, readerPid = READER): string {
+  return `${JSON.stringify({ listener: LISTENER, readerPid, id, prompt: promptOf(id) })}\n`
+}
+
+function promptOf(id: string): string {
+  return `Codex session ${THREAD} sent you this.\n${id}:\n> The parser is done.`
+}
+
+function heardRun(id: string, readerPid = READER) {
+  return { argv: ['node', CLI, 'heard', LISTENER, String(readerPid), id], cwd: PLUGIN_ROOT }
+}
+
+test("each message from a Codex pane enters once, whole, as the plugin's own words, wherever the listener's output is cut", async ($, on) => {
+  const { clock, children, submitted, heards, logs } = await startSession($, on, [NONE], { isListening: true })
+
+  expect(children.map(({ argv, cwd }) => ({ argv, cwd }))).toEqual([{ argv: ['node', CLI, 'listen', ROOT], cwd: PLUGIN_ROOT }])
+  children[0]?.say(messageLine('d1') + messageLine('d2'))
+  await clock.settle()
+  expect(submitted).toEqual(['d1', 'd2'].map(id => ({ text: promptOf(id), context: [], asUser: undefined })))
+  children[0]?.say(messageLine('d3').slice(0, 60))
+  await clock.settle()
+  expect(submitted).toHaveLength(2)
+  children[0]?.say(messageLine('d3').slice(60))
+  await clock.settle()
+  expect(submitted.slice(2).map(({ text }) => text)).toEqual([promptOf('d3')])
+  expect(heards).toEqual([heardRun('d1'), heardRun('d2'), heardRun('d3')])
+  expect(logs).toEqual([])
+})
+
+test('a message from a Codex pane is marked heard only once it has entered, every 15 s until that works, and one that was dropped or could not be marked is logged once', async ($, on) => {
+  let enter = () => {}
+  let endFirstRun = (_: Answer) => {}
+  const LOCKED = exited(1, '', 'claude-errands: job inbox waited 5 seconds for record lock\n')
+  const { clock, children, submitted, heards, logs, dropNextPrompt } = await startSession($, on, Array.from({ length: 12 }, () => NONE), {
+    isListening: true,
+    duringPrompt: () => new Promise(resolve => (enter = resolve)),
+    heardAnswers: [new Promise(resolve => (endFirstRun = resolve)), LOCKED, LOCKED],
+  })
+
+  children[0]?.say(messageLine('d1'))
+  await clock.settle()
+  expect(heards).toEqual([])
+  enter()
+  await clock.settle()
+  expect(heards).toEqual([heardRun('d1')])
+  // A listener started again prints the message while the first run goes on, and only that one can mark it from then on.
+  children[0]?.say(messageLine('d1', 6161))
+  await clock.settle()
+  endFirstRun(exited(0, ''))
+  await clock.settle()
+  expect(heards).toEqual([heardRun('d1'), heardRun('d1', 6161)])
+  await clock.advance(14_999)
+  expect(heards).toHaveLength(2)
+  await clock.advance(1)
+  expect(heards.slice(2)).toEqual([heardRun('d1', 6161)])
+  children[0]?.say(messageLine('d1', 7171))
+  await clock.advance(45_000)
+  expect(heards.slice(3)).toEqual([heardRun('d1', 7171)])
+  dropNextPrompt('blocked by a UserPromptSubmit hook')
+  children[0]?.say(messageLine('d2'))
+  await clock.settle()
+  expect(submitted.map(({ text }) => text)).toEqual([promptOf('d1')])
+  expect(heards).toHaveLength(4)
+  expect(logs).toEqual([
+    'message d1 from a Codex pane reached Claude, but could not be marked heard: job inbox waited 5 seconds for record lock',
+    'message d2 from a Codex pane did not reach Claude: blocked by a UserPromptSubmit hook',
+  ])
+})
+
+const FAILED = { code: 1, signal: null }
+const NO_INBOX = 'the listener for messages from Codex panes stopped: no inbox'
+
+test('a listener that fails is started again after 15 s, and one that repeats a message neither submits it again nor leaves it unheard', async ($, on) => {
+  let isHeldBack = false
+  let enter = () => {}
+  const { clock, children, submitted, heards, logs } = await startSession($, on, Array.from({ length: 12 }, () => NONE), {
+    isListening: true,
+    duringPrompt: async () => {
+      if (isHeldBack) await new Promise<void>(resolve => (enter = resolve))
+    },
+  })
+  // The child leaves its reason on stderr, in pieces and after other lines.
+  const fail = async (index: number) => {
+    children[index]?.say('(node:7) Warning: x\nclaude-errands: no in', 'stderr')
+    children[index]?.say('box\n\n', 'stderr')
+    children[index]?.end(FAILED)
+    await clock.settle()
+  }
+
+  await fail(0)
+  expect(logs).toEqual([NO_INBOX])
+  await clock.advance(14_999)
+  expect(children).toHaveLength(1)
+  await clock.advance(1)
+  expect(children).toHaveLength(2)
+  await fail(1)
+  await clock.advance(15_000)
+  expect(logs).toEqual([NO_INBOX])
+  // A listener that printed a message was working, so the same failure after it is news.
+  children[2]?.say(messageLine('d1'))
+  await clock.settle()
+  // The next one still waits for a running tool call when the listener is started again.
+  isHeldBack = true
+  children[2]?.say(messageLine('d2'))
+  await fail(2)
+  expect(logs).toEqual([NO_INBOX, NO_INBOX])
+  await clock.advance(15_000)
+  // Only the listener that reads now can mark a message heard.
+  children[3]?.say(messageLine('d1', 6161) + messageLine('d2', 6161))
+  await clock.settle()
+  expect(heards).toEqual([heardRun('d1'), heardRun('d1', 6161)])
+  enter()
+  await clock.settle()
+  expect(heards).toEqual([heardRun('d1'), heardRun('d1', 6161), heardRun('d2', 6161)])
+  expect(submitted.map(({ text }) => text)).toEqual([promptOf('d1'), promptOf('d2')])
+  children[3]?.end({ code: 0, signal: null })
+  await clock.advance(60_000)
+  expect(children).toHaveLength(4)
+})
+
+test('a listener that cannot start or that a signal ended is started again, and one that ran for a minute counts as working', async ($, on) => {
+  const { clock, children, logs } = await startSession($, on, Array.from({ length: 12 }, () => NONE), { isListening: true })
+  const cannotStart = 'the listener for messages from Codex panes stopped: $.process.spawn: spawn node ENOENT'
+  const killed = 'the listener for messages from Codex panes stopped: SIGKILL ended cli.ts listen'
+
+  children[0]?.failToStart('spawn node ENOENT')
+  await clock.advance(15_000)
+  expect(logs).toEqual([cannotStart])
+  children[1]?.end({ code: null, signal: 'SIGKILL' })
+  await clock.advance(15_000)
+  expect(logs).toEqual([cannotStart, killed])
+  await clock.advance(59_999)
+  children[2]?.end({ code: null, signal: 'SIGKILL' })
+  await clock.advance(15_000)
+  expect(logs).toEqual([cannotStart, killed])
+  await clock.advance(60_000)
+  children[3]?.end({ code: null, signal: 'SIGKILL' })
+  await clock.settle()
+  expect(logs).toEqual([cannotStart, killed, killed])
+})
+
+test('a line that is not as cli.ts listen prints it is logged and submits nothing, and the next line still does', async ($, on) => {
+  const { clock, children, submitted, logs } = await startSession($, on, [NONE], { isListening: true })
+  const line = { listener: LISTENER, readerPid: READER, id: 'd1', prompt: 'Text.' }
+  const broken = ['not json', '[]', ...[{ ...line, kind: 'x' }, { ...line, listener: '--talk' }, { ...line, readerPid: 0 }, { ...line, id: 'm1' }, { ...line, prompt: '' }].map(item => JSON.stringify(item))]
+
+  children[0]?.say(`${broken.join('\n')}\n${messageLine('d1')}`)
+  await clock.settle()
+  expect(logs).toEqual([
+    'cli.ts listen printed something other than JSON: "not json"',
+    'cli.ts listen printed a line that is no message: [] is not an object',
+    'cli.ts listen printed a line that is no message: keys ["listener","readerPid","id","prompt","kind"] are not listener, readerPid, id and prompt',
+    'cli.ts listen printed a line that is no message: listener "--talk" is no listener id',
+    'cli.ts listen printed a line that is no message: readerPid 0 is no process id',
+    'cli.ts listen printed a line that is no message: id "m1" is no message id',
+    'cli.ts listen printed a line that is no message: prompt "" is no text',
+  ])
+  expect(submitted.map(({ text }) => text)).toEqual([promptOf('d1')])
+})
+
+test('a session with no person at the prompt, as claude -p or the SDK runs, takes no messages from Codex panes', async ($, on) => {
+  const { children } = await startSession($, on, [NONE], { isInteractive: false })
+
+  expect(children).toEqual([])
+})

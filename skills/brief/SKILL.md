@@ -66,6 +66,8 @@ For a split, write:
 
 For a review, write what the commits must do, where the brief or spec for them is, which checks you ran and what they printed, and where a mistake is most likely. The commits themselves go in `--base` and `--head`.
 
+For an answer to a message Codex sent with no job, name the message it answers by its id, then write what Codex asked for and nothing more. See "A message with no job" in the `send` skill.
+
 ## Rules that have worked
 
 - One commit per finding. When you cannot commit, list one change set per finding instead, naming the files and changes. No push, no deploy.

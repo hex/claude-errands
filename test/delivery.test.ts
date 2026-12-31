@@ -577,7 +577,8 @@ test('jobOfTurn follows restart roots and ignores later user messages', async t 
   assert.deepEqual(answers, [
     { kind: 'job', jobId, turnId: 'turn-1' },
     { kind: 'job', jobId, turnId: 'turn-3' },
-    { kind: 'none' }, { kind: 'none' },
+    { kind: 'none' },
+    { kind: 'ambiguous', reason: 'thread thread-a lacks turn absent' },
     { kind: 'ambiguous', reason: 'thread thread-a lacks turn missing needed to trace orphan' },
   ])
 })

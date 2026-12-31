@@ -1,6 +1,7 @@
 // ABOUTME: The $.state contract of the claude-errands mod: what it last learned about live Codex, pi and
 // ABOUTME: omp sessions working in or below this Claude session's directory, what Claude was told of them, and the queued jobs
-// ABOUTME: cli.ts drain stopped that Claude has not been told of; and the input of Code Mode's REPL tool, which the mod hooks.
+// ABOUTME: cli.ts drain stopped that Claude has not been told of; the line cli.ts listen prints for a message from a Codex pane; and the
+// ABOUTME: input of Code Mode's REPL tool, which the mod hooks.
 
 export type Agent = 'codex' | 'pi' | 'omp'
 
@@ -59,6 +60,10 @@ export type DrainReport = { queued: number; stopped: StoppedJob[] }
 // A queued job drain stopped as the footer mod holds it until Claude is told: the job as drain reports it, with the agent its
 // target id names.
 export type StoppedJobToTell = StoppedJob & { agent: Agent }
+
+// One line cli.ts listen prints: a message from a Codex turn no job started, as the prompt Claude reads. The other three are what
+// cli.ts heard takes to record that the prompt entered: the listener, the process that printed the line, and the message's id.
+export type DirectPrompt = { listener: string; readerPid: number; id: string; prompt: string }
 
 // The footer's agents line as plain data, drawn by the footer's own Text or, while a session works, by
 // hooks/sessions.tsx, which animates the spinner and the elapsed time between the footer's redraws.

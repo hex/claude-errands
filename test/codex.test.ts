@@ -9,11 +9,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { WebSocketServer } from '#ws'
-import { codexTransport, listTargets, steerJob, talkTransport } from '../src/codex.ts'
+import { codexTransport, listTargets, traceTurn, steerJob, talkTransport } from '../src/codex.ts'
 import { captureTalkOutcome, withUnanswered } from '../src/outcome.ts'
 import { beginTalkDelivery, settleTalk, loadTalk, pendingTalks, recordTalkSettings, saveTalk, type TalkJob } from '../src/job.ts'
 import type { FakeState } from './fake-daemon.ts'
 import { Daemon } from '../src/daemon.ts'
+
+test('a personal turn has no job, but a missing turn or missing first message cannot establish that', async () => {
+  const turns = [
+    { id: 'typed', status: 'inProgress', error: null, items: [{ type: 'userMessage' }] },
+    { id: 'empty', status: 'completed', error: null, items: [] },
+  ]
+  assert.deepEqual(await traceTurn('thread', 'typed', turns), { kind: 'none' })
+  assert.deepEqual(await traceTurn('thread', 'absent', turns), { kind: 'ambiguous', reason: 'thread thread lacks turn absent' })
+  assert.equal((await traceTurn('thread', 'empty', turns)).kind, 'ambiguous')
+})
 
 const writable = {
   sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: true, excludeSlashTmp: true },

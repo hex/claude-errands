@@ -1,6 +1,7 @@
 // ABOUTME: claude-errands's command line. send queues a validated brief to a live agent session and prints a job id, or with --after
 // ABOUTME: holds it until the job before it ends clean, when drain sends it; wait shows what a job's agent says and how the job ended;
-// ABOUTME: tell answers that agent; targets and nearby list sessions; abandon releases a worktree; setup-pi installs the pi/omp extension.
+// ABOUTME: tell answers that agent; targets and nearby list sessions; abandon releases a worktree; listen and heard pass Claude what Codex
+// ABOUTME: sends from its own pane; setup-pi installs the pi/omp extension.
 import { randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -14,13 +15,14 @@ import { codexTransport, restoreSettings, steerJob, talkTransport } from './code
 import { NoDaemonError } from './daemon.ts'
 import { commonGitDir } from './git.ts'
 import { claimWorktree, closeCommits, commitGrantFor, firstStep, gitAccess, isTalk, loadJob, loadRecord, loadSentJob, loadTalk, needsRestore, needsTalkRestore, openJobFor, pendingSettings, pendingTalks, promoteQueued, queueEntries, rememberTarget, rememberedTarget, recordCommitRule, recordDelivery, recordedWorkspace, recordSettings, recordUnknownIfSending, removeQueueEntry, requireJobId, resolveWorkspace, saveJob, saveQueuedJob, saveTalk, settleJob, settleQueued, settleTalk, stateDir, storedRecords, threadRefusal, waitsInQueue, worktreeHolds, type Job, type QueueAccess, type QueuedJob, type RecordedSettings, type ResolvedWorkspace, type SentJob, type StoredJob, type StoredOutcome, type TalkJob, type TalkOutcome, type WrittenJob } from './job.ts'
+import { heard, listen } from './listen.ts'
 import { recordLoaded } from './loaded.ts'
 import { acknowledgeThrough, keepPollCounts, markAnswered, messageNamed, plainText, quoted, shownMessages, takePollCounts, unacknowledged, unansweredBlocked, type Message, type MessageId } from './messages.ts'
 import { ancestorPids, ancestorProcesses, claudeSettingsSources, newestModeRecord, readClaudeAccess, SESSION_ID, type NewestModeRecord } from './mode.ts'
 import { captureOutcome, captureTalkOutcome, withUnanswered } from './outcome.ts'
 import { nextStep, queuedAccess } from './queue.ts'
 import type { SteerJob, SteerResult } from './talk.ts'
-import { nextTalkMessage, purposeLine, resolvePurpose, talkMessage } from './talk-job.ts'
+import { nextTalkMessage, purposeLine, resolvePurpose, talkMessage, type TalkRequest } from './talk-job.ts'
 import { SendRefusedError, TargetClosedError, type SendAccess, type Target, type Transport, type TurnState } from './transport.ts'
 import type { DrainReport, StoppedJob } from '../types/index.d.ts'
 
@@ -41,6 +43,8 @@ const NOT_ADMITTED_POLLS_BEFORE_STOPPING = 5
 const NOT_ADMITTED_EXIT = 4
 // How often wait looks for a message from the agent between two polls of its session.
 const MESSAGE_LOOK_MS = 1000
+// How often send --answer looks whether the thread still runs a turn.
+const IDLE_LOOK_MS = 5000
 
 // Ends the command with its own exit code, so a caller can tell this stop from a failure, which exits 1.
 class StopError extends Error {
@@ -272,7 +276,8 @@ const handOverTalk = async (fields: Pick<TalkJob, 'id' | 'target' | 'purpose' | 
   }
   console.error(oneLine(describeSettings(settings)))
   console.log(id)
-  if (sessionId === null) return
+  // An answer goes where the question came from, which says nothing about where Claude's next work goes.
+  if (sessionId === null || job.purpose.kind === 'answer') return
   try {
     rememberTarget(sessionId, target)
   } catch (error) {
@@ -281,14 +286,30 @@ const handOverTalk = async (fields: Pick<TalkJob, 'id' | 'target' | 'purpose' | 
   }
 }
 
-// commits: the two a review is about, as Claude named them, or null for a proposal.
-const sendTalk = async (textPath: string, givenTarget: string | undefined, repoPath: string, commits: { base: string; head: string } | null): Promise<void> => {
+// Waits until the thread runs no turn. One that is not listed or cannot be read is left to the send, which gives its own reason.
+const untilIdle = async (target: string, timeoutMinutes: number): Promise<void> => {
+  const deadline = Date.now() + timeoutMinutes * 60_000
+  for (;;) {
+    const thread = (await codexTransport.targets()).find(({ id }) => id === target)
+    if (thread === undefined || !thread.readable || thread.status === 'idle') return
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error(`thread ${target} is still busy after ${timeoutMinutes} min, so nothing was sent`)
+    await new Promise(resolvePause => setTimeout(resolvePause, Math.min(remaining, IDLE_LOOK_MS)))
+  }
+}
+
+const sendTalk = async (textPath: string, repoPath: string, request: TalkRequest): Promise<void> => {
   const original = resolve(textPath)
   // Read once: the copy the agent reads is these exact bytes.
   const text = readFileSync(original, 'utf8')
   if (plainText(text).trim() === '') throw new Error(`${original} says nothing, so nothing was sent`)
-  const purpose = resolvePurpose(resolve(repoPath), commits)
-  const target = await talkTarget(givenTarget, purpose.repo)
+  const purpose = resolvePurpose(resolve(repoPath), request)
+  const target = await talkTarget(request.target, purpose.repo)
+  if (request.kind === 'answer') {
+    await untilIdle(target, request.timeoutMinutes)
+    // Checked again: the thread can close or change its folder while the answer waits.
+    await talkTarget(target, purpose.repo)
+  }
   const id = `errand-${randomUUID()}`
   const briefCopy = copyBrief(id, text)
   await handOverTalk({ id, target, purpose, briefPath: original, briefCopy, message: `${talkMessage(id, briefCopy, purpose)}\n${TOOL_NOTE}` })
@@ -976,7 +997,7 @@ const claudeAccess = (): DecideAccess | null => {
   return decideAccess(access.mode, { networkAllowed: access.networkAllowed })
 }
 
-const USAGE = 'usage: cli.ts send <brief> [--target <id> | --after <jobId>] | send <file> --talk --repo <path> [--base <commit> --head <commit>] [--target <id>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] [--seen <messageId>] | tell <jobId> (<text> | -) [--answers <messageId>[,<messageId>...] | --follow-up] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | setup-pi'
+const USAGE = 'usage: cli.ts send <brief> [--target <id> | --after <jobId>] | send <file> --talk --repo <path> [--base <commit> --head <commit>] [--target <id>] | send <file> --answer --repo <path> --target <id> [--timeout <minutes>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] [--seen <messageId>] | tell <jobId> (<text> | -) [--answers <messageId>[,<messageId>...] | --follow-up] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | listen <root> | heard <listenerId> <readerPid> <messageId> | setup-pi'
 
 const main = async (): Promise<void> => {
   const { positionals, values } = parseArgs({
@@ -984,34 +1005,43 @@ const main = async (): Promise<void> => {
     options: {
       target: { type: 'string' }, after: { type: 'string' }, interval: { type: 'string', default: '30' }, timeout: { type: 'string', default: '110' },
       quiet: { type: 'boolean' }, session: { type: 'string' }, seen: { type: 'string' }, answers: { type: 'string' }, 'follow-up': { type: 'boolean' },
-      talk: { type: 'boolean' }, repo: { type: 'string' }, base: { type: 'string' }, head: { type: 'string' },
+      talk: { type: 'boolean' }, repo: { type: 'string' }, base: { type: 'string' }, head: { type: 'string' }, answer: { type: 'boolean' },
     },
   })
-  const [command, argument, text, ...extra] = positionals
-  if (extra.length > 0 || ((values.quiet !== undefined || values.session !== undefined) && command !== 'nearby')) throw new Error(USAGE)
+  const [command, argument, text, messageId, ...extra] = positionals
+  if (extra.length > 0 || (messageId !== undefined && command !== 'heard') || ((values.quiet !== undefined || values.session !== undefined) && command !== 'nearby')) throw new Error(USAGE)
   if (values.seen !== undefined && command !== 'wait') throw new Error(USAGE)
-  if ((text !== undefined || values.answers !== undefined || values['follow-up'] !== undefined) && command !== 'tell') throw new Error(USAGE)
+  if (text !== undefined && command !== 'tell' && command !== 'heard') throw new Error(USAGE)
+  if ((values.answers !== undefined || values['follow-up'] !== undefined) && command !== 'tell') throw new Error(USAGE)
   if (values.answers !== undefined && values['follow-up'] !== undefined) throw new Error(USAGE)
   // A queued job goes to the target of the job it follows.
   if (values.after !== undefined && (command !== 'send' || values.target !== undefined)) throw new Error(USAGE)
   const { repo, base, head } = values
-  if (values.talk === undefined ? repo !== undefined || base !== undefined || head !== undefined : command !== 'send' || values.after !== undefined) throw new Error(USAGE)
+  if (values.talk === undefined && values.answer === undefined ? repo !== undefined || base !== undefined || head !== undefined : command !== 'send' || values.after !== undefined) throw new Error(USAGE)
   if (command === 'targets' && argument === undefined) return targets()
   if (command === 'setup-pi' && argument === undefined) return setupPi()
   if (command === 'drain' && argument === undefined) return drain()
   if (command === 'loaded' && process.argv.length === 3) return recordLoaded(resolve(import.meta.dirname, '..'), process.ppid, new Date())
   if (argument === undefined) throw new Error(USAGE)
+  if (command === 'listen' && process.argv.length === 4) return listen(argument)
+  if (command === 'heard' && text !== undefined && messageId !== undefined && process.argv.length === 6) return heard(argument, text, messageId)
   if (command === 'send' && values.after !== undefined) {
     requireJobId(values.after)
     return queue(argument, values.after)
   }
+  const { target } = values
+  if (command === 'send' && values.answer !== undefined) {
+    // An answer goes to the thread that asked, never to a remembered one.
+    if (repo === undefined || target === undefined || values.talk !== undefined || base !== undefined || head !== undefined) throw new Error(USAGE)
+    return sendTalk(argument, repo, { kind: 'answer', target, timeoutMinutes: positiveNumber('timeout', values.timeout) })
+  }
   if (command === 'send' && values.talk !== undefined) {
     if (repo === undefined) throw new Error(USAGE)
-    if (base === undefined && head === undefined) return sendTalk(argument, values.target, repo, null)
+    if (base === undefined && head === undefined) return sendTalk(argument, repo, { kind: 'proposal', target })
     if (base === undefined || head === undefined) throw new Error(USAGE)
-    return sendTalk(argument, values.target, repo, { base, head })
+    return sendTalk(argument, repo, { kind: 'review', target, base, head })
   }
-  if (command === 'send') return send(argument, values.target, claudeAccess)
+  if (command === 'send') return send(argument, target, claudeAccess)
   if (command === 'wait' || command === 'tell' || command === 'abandon') requireJobId(argument)
   if (command === 'wait') return wait(argument, positiveNumber('interval', values.interval), positiveNumber('timeout', values.timeout), values.seen)
   if (command === 'tell' && text !== undefined) return tell(argument, text, values['follow-up'] === true ? { kind: 'newJob' } : { kind: 'runningTurn', answers: values.answers?.split(',') ?? [] }, steerJob)

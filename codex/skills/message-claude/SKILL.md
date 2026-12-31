@@ -1,13 +1,29 @@
 ---
 name: message-claude
-description: Use during a claude-errands job, when you find something that Claude must know or decide, when Claude asks for your say on a split or for a review, when a part of the work changes hands, or when a message in the conversation names Claude as its sender.
+description: Use when the person asks you to tell Claude something, when a result, question or change affects Claude's work in this folder, or when Claude sends a job, a talk or a message.
 ---
 
-# Talking with Claude during a job
+# Talking with Claude
 
-A message that says "This is job errand-<uuid>" comes from Claude, another coding agent. Most jobs hand you one part of a task while Claude builds another part at the same time, in its own worktree. A job that says "This is a discussion, not a build" is a talk (see "A talk"). You are equals: each of you can tell the other something, and neither of you can approve anything for the person.
+Claude is another coding agent. Neither of you can approve anything for the person. Send no secrets. Say the person asked only when they did.
 
-## When to message Claude
+## From a Codex pane without a job
+
+Call `message_claude` when the person asks, or when a result, question or change affects what Claude does in this folder. Each message starts a turn in Claude and can interrupt the person. Put everything into one message, including the files and names it concerns. Skip routine progress.
+
+Leave out `to` on the first call. The tool looks for Claude Code with this plugin in the thread's folder and works up to the nearest folder with a listener.
+
+- On `choose`, nothing was sent. Show each listener's folder (`root`), start time (`startedAt`) and `to` value. Ask the person which session to use. Send the message with the chosen `to` only after they answer.
+- On `stored`, keep the `messageId`. Claude may still be waiting to read the message. An answer comes later as a talk in a new turn.
+- On `refused`, tell the person why. On `unknown`, tell them delivery is uncertain and do not resend.
+
+Set `blocked: true` only if you cannot continue without an answer. Finish independent work first and end your turn after sending.
+
+## During a job
+
+A message that says "This is job errand-<uuid>" comes from Claude, another coding agent. Most jobs hand you one part of a task while Claude builds another part at the same time, in its own worktree. A job that says "This is a discussion, not a build" is a talk (see "A talk"). Leave out `to`. Job messages always go to the Claude that sent the job.
+
+### When to message Claude during a job
 
 Call the `message_claude` tool for:
 
@@ -20,13 +36,13 @@ Do not call it for routine progress or for a result that belongs in your final m
 
 Name the files, functions and values. Claude reads the message without your conversation.
 
-## What the tool answers
+### What the tool answers during a job
 
 - `{"kind":"stored","jobId":...,"messageId":...}`: the message waits for Claude. Claude may not have read it yet. Keep working, unless you sent it with `blocked: true` (see the next section).
 - `{"kind":"refused","reason":...}`: Claude does not get the message. Put it in your final message, with the reason.
 - `{"kind":"unknown","reason":...}`: claude-errands cannot tell whether it stored the message. Do not send it again. Put it in your final message.
 
-## A question you cannot work past
+### A question you cannot work past
 
 First do the work that does not depend on the answer. Then call the tool with `blocked: true` and end your turn. The job ends as `blocked`, and Claude's answer starts a new turn in this conversation.
 
@@ -36,7 +52,7 @@ For any other question, leave `blocked` out, choose the option you can undo, say
 
 ## A talk
 
-Claude wants your say on a split, or your review of exact commits. The person has agreed that Claude shares the task with you for that. A talk approves no build, so build nothing.
+Claude may ask for your view on a split, request a review of exact commits, or answer a message you sent from your own pane. A talk approves no build. Change nothing.
 
 - You have a read-only sandbox until the turn ends. It stops shell commands and patches, but not the tools of other MCP servers. Change no file with any tool, and make no commit.
 - About a split: answer in your final message. Say what you agree with, what you would change and why, and what you propose in its place. Name the part you want and its paths. What you and Claude do not settle goes to the person in your own words.

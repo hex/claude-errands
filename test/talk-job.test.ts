@@ -98,7 +98,7 @@ const session = async (t: TestContext) => {
     items: [{ type: 'userMessage', clientId: id }, ...(status === 'inProgress' ? [] : [{ type: 'agentMessage', phase: 'final_answer', text: finalMessage }])],
   })
   return {
-    ...made, state, text, cli, calls, thread,
+    ...made, state, text, cli, calls, thread, turn,
     running: (id: string, settings: unknown = WRITABLE): void => thread({ status: { type: 'active', activeFlags: [] }, turns: [turn(id, 'inProgress')], settings }),
     ended: (id: string, status = 'completed'): void => thread({ turns: [turn(id, status)] }),
     // What the talk's agent sends with message_claude from its turn, and the tool's answer.
@@ -194,6 +194,79 @@ test('a refused talk is settled, never queued, and says when it left its thread 
   assert.deepEqual([overtaken.status, overtaken.stdout], [1, ''])
   assert.match(overtaken.stderr, /^Settings narrowed from .* Restore pending because .*no update now.*\nclaude-errands: another turn started first; removed talk \S+ from thread thread-a\n$/)
   assert.deepEqual([second?.delivery, second?.outcome?.kind], ['refused', 'abandoned'])
+})
+
+test('an answer records nothing while its thread runs a turn, goes out once it is idle in the same project, and gives up at its timeout', async t => {
+  const s = await session(t)
+  const busy = { loaded: [THREAD], status: { type: 'active', activeFlags: [] } }
+  const answer = ['send', s.text, '--answer', '--repo', s.repo, '--target', THREAD]
+  s.thread(busy)
+  assert.deepEqual(await s.cli(...answer, '--timeout', '0.02'), { status: 1, stdout: '', stderr: `claude-errands: thread ${THREAD} is still busy after 0.02 min, so nothing was sent\n` })
+  assert.deepEqual([s.talks(), s.calls('thread/queue/add')], [[], []])
+
+  // Sends the answer while the thread is busy, and gives the thread its next state once send has seen that.
+  const sendUntil = async (next: Partial<FakeState>): Promise<Result> => {
+    s.thread(busy)
+    const looks = (): number => s.calls('thread/loaded/list').length
+    const before = looks()
+    const sending = s.cli(...answer)
+    while (looks() === before) await pause(50)
+    assert.deepEqual(s.talks(), [])
+    s.thread({ loaded: [THREAD], ...next })
+    return sending
+  }
+  const outside = temp(t)
+  assert.deepEqual(await sendUntil({ cwd: outside }), { status: 1, stdout: '', stderr: `claude-errands: thread ${THREAD} works in ${outside}, which neither holds nor is inside the repository ${s.repo}; pick a thread with: targets\n` })
+  assert.deepEqual([s.talks(), s.calls('thread/queue/add')], [[], []])
+  const sent = await sendUntil({ onAdd: 'start' })
+  assert.deepEqual([sent.status, sent.stdout], [0, `${s.talks()[0]?.id}\n`], sent.stderr)
+  assert.deepEqual(s.calls('thread/queue/add').map(call => call.clientUserMessageId), [s.talks()[0]?.id])
+})
+
+test('an answer and its follow-up read to Codex as an answer, and neither changes the thread the next send goes to', async t => {
+  const s = await session(t)
+  const asking = 'thread-b'
+  const over: FakeState['turns'] = []
+  // Runs a command that sends a talk, with its turn shown as running once it is queued and then as over.
+  const started = async (command: Promise<Result>): Promise<TalkJob> => {
+    const before = new Set(s.talks().map(talk => talk.id))
+    const added = s.calls('thread/queue/add').length
+    while (s.calls('thread/queue/add').length === added && !await Promise.race([command.then(() => true), pause(20, false)]));
+    const talk = s.talks().find(({ id }) => !before.has(id))
+    s.thread({ status: { type: 'active', activeFlags: [] }, turns: [...over, s.turn(talk?.id ?? '', 'inProgress')], settings: HELD.settings })
+    const { status, stderr } = await command
+    assert.equal(status, 0, stderr)
+    assert.ok(talk)
+    over.push(s.turn(talk.id, 'completed'))
+    s.thread({ turns: over })
+    return talk
+  }
+  s.thread({})
+  await started(s.cli('send', s.text, '--talk', '--repo', s.repo, '--target', THREAD))
+  const answer = await started(s.cli('send', s.text, '--answer', '--repo', s.repo, '--target', asking))
+  assert.equal(answer.message, [
+    `Claude is answering your message from this Codex conversation. Read ${answer.briefCopy} in full. This is job ${answer.id}.`,
+    `The repository is ${s.repo}.`,
+    gitLine(answer.message),
+    'Read the answer and address any remaining question in your final message. Do not start implementation work.',
+    READ_ONLY,
+    TOOL_NOTE,
+  ].join('\n'))
+  assert.match((await s.cli('wait', answer.id)).stdout, new RegExp(`^Job: ${answer.id}\\nTalk: answer about ${s.repo}\\nOutcome: completed\\n`))
+
+  const next = await started(s.cli('tell', answer.id, 'Yes, for both.', '--follow-up'))
+  assert.equal(next.message, [
+    FROM_CLAUDE, '', '> Yes, for both.', '',
+    `This is job ${next.id}. It goes on from job ${answer.id}. Read ${answer.briefCopy} in full again: it still holds.`,
+    `The repository is ${s.repo}.`,
+    gitLine(next.message),
+    'Read the answer and address any remaining question in your final message. Do not start implementation work.',
+    READ_ONLY,
+    TOOL_NOTE,
+  ].join('\n'))
+
+  await started(s.cli('send', s.text, '--talk', '--repo', s.repo))
+  assert.deepEqual(s.calls('thread/queue/add').map(({ threadId }) => threadId), [THREAD, asking, asking, THREAD])
 })
 
 test('a talk whose delivery is unknown is not sent again, and wait puts the settings back once its turn shows', async t => {

@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
-const USAGE = 'claude-errands: usage: cli.ts send <brief> [--target <id> | --after <jobId>] | send <file> --talk --repo <path> [--base <commit> --head <commit>] [--target <id>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] [--seen <messageId>] | tell <jobId> (<text> | -) [--answers <messageId>[,<messageId>...] | --follow-up] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | setup-pi\n'
+const USAGE = 'claude-errands: usage: cli.ts send <brief> [--target <id> | --after <jobId>] | send <file> --talk --repo <path> [--base <commit> --head <commit>] [--target <id>] | send <file> --answer --repo <path> --target <id> [--timeout <minutes>] | wait <jobId> [--interval <seconds>] [--timeout <minutes>] [--seen <messageId>] | tell <jobId> (<text> | -) [--answers <messageId>[,<messageId>...] | --follow-up] | targets | nearby <dir> (--session <claudeSessionId> | --quiet) | abandon <jobId> | drain | loaded | listen <root> | heard <listenerId> <readerPid> <messageId> | setup-pi\n'
 const CLAUDE_SESSION = '0b1c2d3e-0000-4000-8000-000000000001'
 
 const scratch = (t: TestContext): string => {
@@ -160,12 +160,30 @@ test('wait and send take no text, only wait takes --seen, and only tell takes --
   }
 })
 
-test('a talk needs a repository, both commits or neither, and nothing to queue behind, and only send takes its options', t => {
+test('a talk needs a repository, both commits or neither, and nothing to queue behind, an answer a thread and no commits, and only send takes their options', t => {
   const talk = ['send', 'question.md', '--talk']
+  const answer = ['send', 'answer.md', '--answer', '--repo', '/work']
   for (const args of [talk, [...talk, '--repo', '/work', '--base', 'main'], [...talk, '--repo', '/work', '--head', 'main'], [...talk, '--repo', '/work', '--after', canonical],
-    ['send', 'brief.md', '--repo', '/work'], ['send', 'brief.md', '--base', 'main', '--head', 'side'], ['wait', canonical, '--talk', '--repo', '/work'], ['targets', '--repo', '/work']]) {
+    ['send', 'brief.md', '--repo', '/work'], ['send', 'brief.md', '--base', 'main', '--head', 'side'], ['wait', canonical, '--talk', '--repo', '/work'], ['targets', '--repo', '/work'],
+    answer, ['send', 'answer.md', '--answer', '--target', 'thread-a'], ...[['--talk'], ['--base', 'main'], ['--head', 'main'], ['--base', 'main', '--head', 'side']].map(extra => [...answer, '--target', 'thread-a', ...extra]), [...answer, '--after', canonical],
+    ['wait', canonical, '--answer', '--repo', '/work', '--target', 'thread-a']]) {
     const result = cli(t, ...args)
     assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', USAGE], args.join(' '))
+  }
+})
+
+test('listen takes one folder alone, and heard takes exactly a listener id, a process id and a message id', t => {
+  for (const args of [['listen'], ['listen', '/work', '/other'], ['listen', '/work', '--quiet'], ['heard', '10-1', '20'], ['heard', '10-1', '20', 'd1', 'd2'], ['heard', '10-1', '20', 'd1', '--timeout', '5'], ['tell', canonical, 'Use 404.', 'd1']]) {
+    const result = cli(t, ...args)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', USAGE], args.join(' '))
+  }
+  for (const [args, error] of [
+    [['../jobs', '20', 'd1'], '"../jobs" is not a listener id'],
+    [['10-1', '0', 'd1'], '"0" is not a process id'],
+    [['10-1', '20', 'm1'], '"m1" is not the id of a message to a listener'],
+  ] as const) {
+    const result = cli(t, 'heard', ...args)
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `claude-errands: ${error}\n`])
   }
 })
 

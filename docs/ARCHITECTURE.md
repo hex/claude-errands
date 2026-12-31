@@ -49,8 +49,8 @@ claude-errands/
   codex/skills/message-claude/SKILL.md  when the agent messages Claude, and what a message from Claude means
   codex/skills/commit-changes/SKILL.md  when the agent commits through the tool, and what to do after each answer
   skills/brief/SKILL.md      how to write a brief, with the template
-  skills/send/SKILL.md       how to send, wait, act on each outcome, hold a talk, review commits and hand a part over
-  src/cli.ts                 argument parsing, subcommands: send, wait, tell, targets, nearby, abandon, drain, setup-pi
+  skills/send/SKILL.md       how to send, wait, act on each outcome, answer a message, hold a talk, review commits and hand a part over
+  src/cli.ts                 argument parsing, subcommands: send, wait, tell, targets, nearby, abandon, drain, loaded, listen, heard, setup-pi
   src/brief.ts               parse a brief file into a Brief, or reject it
   src/transport.ts           the Transport and TalkTransport interfaces and the TurnState type
   src/codex.ts               Codex implementation of Transport
@@ -59,7 +59,9 @@ claude-errands/
   pi/claude-errands.ts       extension pi and omp load: answers hello and send on a socket in live/, runs queued jobs
   src/job.ts                 job records, the queue of jobs sent with --after, and the remembered target
   src/messages.ts            the messages a job's agent sends Claude, and how they are printed
-  src/talk.ts                the types cli.ts and codex/server.ts share with codex.ts for messages
+  src/inbox.ts               the messages Codex sends with no job, one file per Claude Code process, and which Claude Code gets each
+  src/listen.ts              the child the footer mod holds, which prints those messages for one Claude Code, and heard, which records the ones Claude has
+  src/talk.ts                the types cli.ts, codex/server.ts, codex.ts and inbox.ts share for messages
   src/talk-job.ts            what a talk is about and what its agent reads
   src/queue.ts               what a queued job does next, and the settings it goes out with
   src/outcome.ts             turn state plus git facts to an Outcome
@@ -255,6 +257,13 @@ Review exactly the commits <base>..<head> in <repo>, whatever its branches hold 
 Open your final message with your verdict on that commit, then list each finding with its file, line and evidence.
 ```
 
+An answer to a message with no job has a proposal's lines, except the first and the third:
+
+```
+Claude is answering your message from this Codex conversation. Read <absolute path of the job's copy of the file> in full. This is job <jobId>.
+Read the answer and address any remaining question in your final message. Do not start implementation work.
+```
+
 ### Jobs and the remembered target
 
 State lives under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`.
@@ -262,7 +271,8 @@ State lives under `${XDG_STATE_HOME:-~/.local/state}/claude-errands/`.
 - `jobs/<jobId>.json`, mode 600: job id, transport, target, the exact message the agent is sent, original brief path, worktree, branch, base commit, hashes of paths already modified at send time, the branches ahead of the base commit at send time and the commits they pointed to, allow-list, Claude session id, time sent, delivery state, and the outcome once captured.
 - `jobs/<jobId>.brief.md`: the brief copy the agent reads.
 - `messages/<jobId>/<messageId>.json`: one message from the job's agent, described under "Messages during a job".
-- `targets/<CLAUDE_CODE_SESSION_ID>.json`: the target last given with `--target` in that Claude session.
+- `inbox/<Claude pid>-<start second>.json`: the messages Codex sent one Claude Code process with no job, described under "A message with no job".
+- `targets/<CLAUDE_CODE_SESSION_ID>.json`: the default target for this Claude session. Refused sends, answers and follow-ups to answers leave it unchanged.
 
 The record is written with delivery state `sending` before the transport's `send` is called, and becomes `sent` when it returns. A job refused before the queue call is settled with delivery state `refused`.
 
@@ -290,13 +300,33 @@ Added 2026-12-29. Claude and a Codex agent can each send the other a message whi
 
 **`blocked`.** A turn that completes on a question looks finished, and the job queued behind it would go out. When a message marked as blocked has no answer, `storeOutcome` records `blocked` in place of `completed`, with the ids of those messages. It reads them under the job's record lock, after the change report, so it misses none stored meanwhile. Then `nextStep` cancels the queued job as it does for any end but `completed`.
 
+### A message with no job
+
+Added 2026-12-31. Codex can also message Claude in a turn that the person started. `docs/REFERENCE.md` has the tool's answers, the text Claude reads and the limits.
+
+**Which Claude Code.** `jobOfTurn` separates a turn that no job started (`none`) from one whose job it cannot find (`ambiguous`), and only `none` goes on. `threadCwd` reads the thread's folder from the daemon. `store` in `inbox.ts` compares it with the project folder of each Claude Code that listens, with symlinks resolved, and takes the nearest one at or above it. When more than one has that folder it stores nothing and returns them, so that the person picks.
+
+**The store.** `inbox/` holds one file per Claude Code process, named after its pid and the second it started, so a later process with the same pid is another listener. Picking a listener and finding a repeated call read every file, so one lock covers them all. `store` runs `ps` once. It removes the file of each Claude Code that has ended, and passes over a listener whose reader process has gone.
+
+**Why a held child.** `wait` cannot wake Claude here, because there is no job to wait on. The mod's watch loop could look at the inbox, but it does not run while a tool call runs (measured on Claude Code 2.1.352, 2026-12-18), and it looks only every 5 to 60 seconds. For that reason the mod holds `cli.ts listen` with `$.process.spawn` from `session.start` on, and the child looks once a second. The mod heard such a child during a running Bash call (measured on Claude Code 2.1.358, 2026-12-31).
+
+**From the child to Claude.** The child prints each message with the finished prompt, because the mod cannot import `src/`. The mod gives that prompt to `$.prompt.submit` with `wait: false`, and with neither `asUser` nor `consent`, so it counts as the plugin's words and not as the person's. With Claude idle, a turn started after 67 ms. With Claude busy, the prompt entered the running turn after the tool call (both measured on Claude Code 2.1.358). The transcript names the plugin on that row.
+
+**Twice rather than never.** Printing a message does not prove that Claude has it. The mod runs `cli.ts heard` only when `$.prompt.submit` has settled without a drop, and again every 15 seconds while that run fails. Until one works the message counts as unheard, and a child that starts again prints it again. The mod remembers the messages it has submitted since it loaded, so one load submits none of them twice. The next load does not know them: a reload before the submit has settled, or before `heard` has worked, can hand Claude a message a second time. Marking the message before the submit would lose it when the submit fails. Only the newest child can mark a message, so when that child prints one the mod has submitted, the mod runs `heard` again with its pid. A dropped message waits for the next load.
+
+**How the child ends.** The mod's loop over the child's output keeps it alive, so unloading the module kills it. That is how a reload replaces it. The listener's record names its newest reader, and an older child that finds another pid there ends. A child also ends when Claude Code, its parent process, has gone. The mod starts a child that failed again after 15 seconds, and leaves one that ended with exit code 0.
+
+**Who does not listen.** The mod holds no child when `session.start` says `isInteractive: false`, as for `claude -p` and the SDK. A teammate in a pane of its own is a second Claude Code in the same folder, and Codex would ask the person which one each time. The child finds `--parent-session-id` on the command line of its parent process there and ends without listening.
+
+**The answer.** Ruled 2026-12-31. Claude may answer what Codex asked without asking the person, and nothing more. Handing over work, a split, work that Codex proposes and anything beyond the answer still need the person's yes. The answer is a talk about the repository of the thread's folder, so its turn runs read-only. Claude often wakes before Codex's turn has ended, and a talk needs an idle thread, so `send --answer` waits for that and checks the thread's folder again before it records the talk. It does not write the remembered target. Otherwise Claude's next brief would go to whichever session asked last. A loop cannot run by itself: only a turn that the person started has no job, and what Codex says in the answer's turn goes to `wait`.
+
 ### Talks
 
-Added 2026-12-29. A talk is a read-only discussion with a Codex thread: about a proposal, or a review of exact commits. `send <file> --talk --repo <path>` sends one, and `docs/REFERENCE.md` has the command, its refusals and its report.
+Added 2026-12-29. A talk is a read-only discussion with a Codex thread: about a proposal, a review of exact commits, or Claude's answer to a message with no job. `send <file> --talk --repo <path>` sends the first two, `send <file> --answer` the third, and `docs/REFERENCE.md` has the commands, their refusals and their report.
 
 **A record of its own kind.** A build's record always has a worktree, a branch, a baseline and an allow-list, and a talk has none of them. A talk is a `TalkJob` with `kind: 'talk'`, and `isTalk` separates the two. `loadJob` and `storedJobs` give builds only, so the worktree claim, the change report and the queue never meet a talk, and `send --after <talk>` fails there. `captureTalkOutcome` stores no change report. `wait`, `tell` and `abandon` load either kind and keep one path for messages and `blocked`.
 
-**The purpose.** `resolvePurpose` in `talk-job.ts` turns `--repo` into the root of its working tree and `--base` and `--head` into full commit ids, and checks that the base is an ancestor of the head. A follow-up copies the ended talk's purpose, so it cannot move to other commits.
+**The purpose.** `resolvePurpose` in `talk-job.ts` turns `--repo` into the root of its working tree and `--base` and `--head` into full commit ids, and checks that the base is an ancestor of the head. A follow-up copies the ended talk's purpose, so it cannot move to other commits, and one on an answer is an answer too.
 
 **The order of the settings.** `talkTransport` in `codex.ts` has two operations, `sendTalk` and `restoreTalk`, both under the thread's settings lock. `sendTalk` works in this order:
 
@@ -316,7 +346,7 @@ The thread must be idle with an empty queue because settings belong to the threa
 
 **What read-only covers.** The sandbox stops shell commands and patches. MCP servers run outside it, which is why `message_claude` works during a talk, and why another server's tool could still write. The talk's message asks the agent to change nothing with any tool. Nothing checks that.
 
-**Rules without code.** The person's consent, the two rounds, the verdict that holds for one commit, and the handoff that needs an acceptance are texts: the planning prompt and the note in `hooks/register.tsx`, the `send` skill, and the skill Codex loads. Claude keeps the split, the answers, the verdicts and the handoffs in one file per task. claude-errands neither stores nor checks them.
+**Rules without code.** The person's consent, the one answer that needs none (see "A message with no job"), the two rounds, the verdict that holds for one commit, and the handoff that needs an acceptance are texts: the planning prompt and the note in `hooks/register.tsx`, the `send` skill, and the skill Codex loads. Claude keeps the split, the answers, the verdicts and the handoffs in one file per task. claude-errands neither stores nor checks them.
 
 ### Queued jobs
 
@@ -339,7 +369,7 @@ The settings of a job `drain` sends come from `queuedAccess` in `queue.ts`. It u
 
 `drain` prints `{"queued": <count>, "stopped": [<job>, ...]}`: this Claude's jobs still queued, and the jobs this run took out of the queue without handing them to their session. `drainOne` returns such a job in three ways. A cancel, and a check that throws before the `sending` record, count only when this run's `settleQueued` stored the outcome, as `cancelled` and `refused`: a job that `abandon` or another drain settled first is not this run's to report. After a throw past the `sending` record, `stoppedInDelivery` reads the job record: delivery `refused` gives `refused`, delivery `unknown` with no outcome gives `unknown`, and any other record gives nothing. A throw before that record never reads it, so of two drains at once only the one that settled the job or wrote its `sending` record lists it. The mod runs `drain` after each timed `nearby` check, awaited, with a 120-second limit, since settling a job and taking the baseline of a large folder can take over 10 seconds. The mod counts a failed drain as none queued and shows it with `$.ui.log`, a dim transcript line, unless the drain before it failed for the same reason: `watch` hands each drain the reason the one before it logged. A report with a key, a job key, a kind or a target id it does not know counts as a failed drain, so the mod keeps none of its jobs. While the count is above zero, the next check comes in 5 seconds.
 
-`send` without `--target` uses the remembered target, which is written only after a thread takes the job, so a target `send` refuses with `--target` is not remembered. A remembered target whose thread later closes stays remembered, and `send` refuses it until `--target` names a live thread. With no remembered target it fails and prints the `targets` listing, so Claude can ask the person which thread to use. With `CLAUDE_CODE_SESSION_ID` unset, `--target` is required every time.
+`send` without `--target` uses the remembered target, which is written only after a thread takes the job, so a target `send` refuses with `--target` is not remembered. An answer to a message with no job never writes it. A remembered target whose thread later closes stays remembered, and `send` refuses it until `--target` names a live thread. With no remembered target it fails and prints the `targets` listing, so Claude can ask the person which thread to use. With `CLAUDE_CODE_SESSION_ID` unset, `--target` is required every time.
 
 claude-errands cannot tell whether another session owns a thread. Choosing the target explicitly once per Claude session is the guard.
 
@@ -416,8 +446,8 @@ claude-errands reports. It never reverts, resets, or amends the agent's work.
 ### Skills
 
 - **brief**: the template above, the rules that worked (one commit per finding, quote the failing test line before the fix, "where a finding and the spec disagree, follow the spec and say so", final message lists commit ids and what did not fit), and the instruction to keep Claude's and the agent's allow-lists disjoint.
-- **send** runs `send` and starts `wait` as a background Bash task. Claude builds and checks its part while the agent works. Claude reports any `Outside allow-list` entry first. For `completed`, Claude reads the final answer. For finished work, Claude checks the commits, the change report and how the parts fit before merging. For a question, Claude sends a follow-up brief if the spec gives the answer. Otherwise Claude asks the person. For a refusal, Claude quotes the reason verbatim. With no final answer, Claude checks the commits and change report and tells the person what it found. The skill also covers messages during a job: reading and answering the agent's, and telling the agent when Claude's part changes what it relies on. It says when Claude may share a task in a talk, how each side reviews the other's exact commits before a merge, and what makes a handoff count.
-- **message-claude**, which only Codex loads, says when to call `message_claude`, what its results mean, what a message from Claude can and cannot ask for, how to answer a talk, and when a handoff counts.
+- **send** runs `send` and starts `wait` as a background Bash task. Claude builds and checks its part while the agent works. Claude reports any `Outside allow-list` entry first. For `completed`, Claude reads the final answer. For finished work, Claude checks the commits, the change report and how the parts fit before merging. For a question, Claude sends a follow-up brief if the spec gives the answer. Otherwise Claude asks the person. For a refusal, Claude quotes the reason verbatim. With no final answer, Claude checks the commits and change report and tells the person what it found. The skill also covers messages during a job: reading and answering the agent's, and telling the agent when Claude's part changes what it relies on. It says when Claude may share a task in a talk, when it may answer a message with no job without asking the person, how each side reviews the other's exact commits before a merge, and what makes a handoff count.
+- **message-claude**, which only Codex loads, says when to call `message_claude`, during a job and without one, what its results mean, what a message from Claude can and cannot ask for, how to answer a talk, and when a handoff counts.
 - **commit-changes**, which only Codex loads, says when to call `commit_changes`, how to list the paths, and what to do after each of its answers.
 
 ### pi and omp sessions

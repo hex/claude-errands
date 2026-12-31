@@ -2,10 +2,11 @@
 // ABOUTME: shows them at the right of the prompt footer, notifies when one waits for approval, asks Claude to plan the split, and
 // ABOUTME: after Claude edits a project file asks it to send an idle session with no job from it a part an approved split has left.
 // ABOUTME: It runs `cli.ts drain`, and tells Claude and the footer of each queued job drain took out of the queue without sending it.
+// ABOUTME: It holds `cli.ts listen` as a child and hands Claude, as a prompt of the plugin's own, each message Codex sends from its pane.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ProcessRunResult, Register, ToolCallResult } from 'claude-code'
 
-import type { Agent, AgentSession, AgentsNearby, Check, CheckResult, DrainReport, LineSegment, NearbySession, StoppedJob, StoppedJobToTell } from '../types'
+import type { Agent, AgentSession, AgentsNearby, Check, CheckResult, DirectPrompt, DrainReport, LineSegment, NearbySession, StoppedJob, StoppedJobToTell } from '../types'
 import { AGENTS, drawLine } from './line'
 
 // The shape names what changed last: idle sessions carry this Claude session's jobs to them.
@@ -43,6 +44,10 @@ const REMIND_TIMEOUT_MS = 8_000
 // A drain may settle the job before a queued one, then take a baseline of the worktree before it sends that one: over 10 s in a
 // large folder.
 const DRAIN_TIMEOUT_MS = 120_000
+const LISTEN_AGAIN_MS = 15_000
+const HEARD_AGAIN_MS = 15_000
+// A listener that ran this long was working before it failed.
+const LISTEN_WORKED_MS = 60_000
 // Characters that end a line or draw nothing: controls (C0, DEL, C1), format characters, U+2028 and U+2029.
 const INVISIBLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
 const LABEL_MAX = 40
@@ -52,9 +57,12 @@ const REASON_MAX = 200
 const FOOTER_FAILURE_MAX = 80
 
 export const register: Register = on => {
+  const submitted: Submitted = new Map()
   on('session.start', async ($, e, next) => {
     void recordLoaded($)
     void watch($)
+    // Codex would find a claude -p or SDK session beside the one the person talks to, and ask the person which one it means.
+    if (e.isInteractive) void listen($, submitted)
 
     return next(e)
   })
@@ -174,17 +182,139 @@ export const register: Register = on => {
 // Runs cli.ts loaded, which records this plugin folder's version and git commit under Claude's pid, so a shell can tell which copy
 // of the mod a running Claude Code loaded. A failure is logged; the footer works without the record.
 async function recordLoaded($: EngineInterface) {
-  const failed = await $.process
-    .run(['node', `${$.plugin.root}/src/cli.ts`, 'loaded'], { cwd: $.plugin.root, timeoutMs: RUN_TIMEOUT_MS })
-    .then(
-      (ran: ProcessRunResult) => {
-        if (ran.exitCode === 0) return null
-        const firstLine = ran.stderr.split('\n')[0]?.trim()
-        return firstLine ? withoutPrefix(firstLine) : `cli.ts loaded exited ${ran.exitCode} with nothing on stderr`
-      },
-      (error: unknown) => withoutPrefix(message(error)),
-    )
+  const failed = await runToRecord($, ['loaded'])
   if (failed !== null) $.ui.log(`could not record the loaded copy: ${failed}`)
+}
+
+// Runs a cli.ts command that records something and prints nothing. Returns why it failed, or null.
+function runToRecord($: EngineInterface, args: readonly [command: string, ...rest: string[]]): Promise<string | null> {
+  return $.process.run(['node', `${$.plugin.root}/src/cli.ts`, ...args], { cwd: $.plugin.root, timeoutMs: RUN_TIMEOUT_MS }).then(
+    (ran: ProcessRunResult) => {
+      if (ran.exitCode === 0) return null
+      const firstLine = ran.stderr.split('\n')[0]?.trim()
+      return firstLine ? withoutPrefix(firstLine) : `cli.ts ${args[0]} exited ${ran.exitCode} with nothing on stderr`
+    },
+    (error: unknown) => withoutPrefix(message(error)),
+  )
+}
+
+// A message from a Codex pane this load has submitted. readerPid: the listener process that printed it last, the only one that can mark
+// it heard. stage: entering until the submit has settled, and for good when the message was dropped; marking while cli.ts heard runs or
+// waits to run again; marked once it has worked.
+type SubmittedMessage = { listener: string; id: string; readerPid: number; stage: 'entering' | 'marking' | 'marked' }
+// By listener and message id.
+type Submitted = Map<string, SubmittedMessage>
+
+// Holds cli.ts listen for the session's life and starts it again after it failed. It is not started again once it ended by itself:
+// another took its place, this Claude is a teammate in a pane of its own, or Claude Code is ending. reported is the failure the one
+// before it logged, null when that one worked: a listener that keeps failing the same way is logged once.
+async function listen($: EngineInterface, submitted: Submitted, reported: string | null = null) {
+  const startedAt = await $.clock.now()
+  const { failed, hasPrinted } = await runListener($, submitted)
+  if (failed === null) return
+  const hasWorked = hasPrinted || (await $.clock.now()) - startedAt >= LISTEN_WORKED_MS
+  if (hasWorked || failed !== reported) $.ui.log(`the listener for messages from Codex panes stopped: ${failed}`)
+  $.clock.after(LISTEN_AGAIN_MS, () => void listen($, submitted, failed))
+}
+
+// Runs cli.ts listen to its end and submits each message it prints. Returns why it failed, null when it exited 0, and whether it
+// printed a message.
+async function runListener($: EngineInterface, submitted: Submitted): Promise<{ failed: string | null; hasPrinted: boolean }> {
+  const partial = { stdout: '', stderr: '' }
+  let lastError = ''
+  let hasPrinted = false
+  try {
+    const child = $.process.spawn({ argv: ['node', `${$.plugin.root}/src/cli.ts`, 'listen', await $.session.root()], cwd: $.plugin.root })
+    for await (const { stream, text } of child) {
+      // A piece ends where the child's write did, so a line is whole only at its line break.
+      const lines = (partial[stream] + text).split('\n')
+      partial[stream] = lines.pop() ?? ''
+      for (const line of lines) {
+        if (stream === 'stderr') {
+          lastError = line.trim() || lastError
+          continue
+        }
+        const printed = parseDirectPrompt(line)
+        if (typeof printed === 'string') $.ui.log(`cli.ts listen printed ${printed}`)
+        else {
+          hasPrinted = true
+          void submitDirect($, submitted, printed)
+        }
+      }
+    }
+    const { code, signal } = await child.result
+    if (code === 0) return { failed: null, hasPrinted }
+    const reason = withoutPrefix(partial.stderr.trim() || lastError)
+    return { failed: reason || (signal === null ? `cli.ts listen exited ${code} with nothing on stderr` : `${signal} ended cli.ts listen`), hasPrinted }
+  } catch (error) {
+    return { failed: withoutPrefix(message(error)), hasPrinted }
+  }
+}
+
+const DIRECT_KEYS = ['listener', 'readerPid', 'id', 'prompt']
+
+// One line of cli.ts listen: exactly its four keys, each of its own form, or what it printed in place of that.
+function parseDirectPrompt(line: string): DirectPrompt | string {
+  let item: unknown
+  try {
+    item = JSON.parse(line)
+  } catch {
+    return `something other than JSON: ${JSON.stringify(line.slice(0, 80))}`
+  }
+  const noMessage = 'a line that is no message:'
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return `${noMessage} ${JSON.stringify(item)} is not an object`
+  const keys = Object.keys(item)
+  if (keys.length !== DIRECT_KEYS.length || !DIRECT_KEYS.every(key => keys.includes(key))) return `${noMessage} keys ${JSON.stringify(keys)} are not listener, readerPid, id and prompt`
+  const listener = 'listener' in item ? item.listener : undefined
+  const readerPid = 'readerPid' in item ? item.readerPid : undefined
+  const id = 'id' in item ? item.id : undefined
+  const prompt = 'prompt' in item ? item.prompt : undefined
+  // These three go back to cli.ts as arguments.
+  if (typeof listener !== 'string' || !/^[1-9]\d*-\d+$/.test(listener)) return `${noMessage} listener ${JSON.stringify(listener)} is no listener id`
+  if (typeof readerPid !== 'number' || !Number.isSafeInteger(readerPid) || readerPid <= 0) return `${noMessage} readerPid ${JSON.stringify(readerPid)} is no process id`
+  if (typeof id !== 'string' || !/^d[1-9]\d*$/.test(id)) return `${noMessage} id ${JSON.stringify(id)} is no message id`
+  if (typeof prompt !== 'string' || prompt === '') return `${noMessage} prompt ${JSON.stringify(prompt)} is no text`
+  return { listener, readerPid, id, prompt }
+}
+
+// Submits a message from a Codex pane as the plugin's own words, never the person's, into the running turn or as a turn of its own, and
+// marks it heard once it has entered. One that did not enter stays unheard, so the next load is given it again. A listener started
+// again prints each unheard message once more: one this load has submitted is not submitted again, only marked for the new listener.
+async function submitDirect($: EngineInterface, submitted: Submitted, { listener, readerPid, id, prompt }: DirectPrompt) {
+  const key = `${listener} ${id}`
+  const known = submitted.get(key)
+  if (known !== undefined) {
+    known.readerPid = readerPid
+    if (known.stage === 'marked') await markHeard($, known)
+    return
+  }
+  const entry: SubmittedMessage = { listener, id, readerPid, stage: 'entering' }
+  submitted.set(key, entry)
+  const refused = await $.prompt.submit({ text: prompt, wait: false }).then(
+    result => result.drop ?? null,
+    (error: unknown) => withoutPrefix(message(error)),
+  )
+  if (refused !== null) {
+    $.ui.log(`message ${id} from a Codex pane did not reach Claude: ${refused}`)
+    return
+  }
+  await markHeard($, entry)
+}
+
+// Runs cli.ts heard for a message that has entered, and again every 15 s until it works. Until then a reload hands Claude the message
+// a second time. reported is the failure the run before it logged, null for none: the same one is logged once.
+async function markHeard($: EngineInterface, entry: SubmittedMessage, reported: string | null = null) {
+  entry.stage = 'marking'
+  const { listener, id, readerPid } = entry
+  const failed = await runToRecord($, ['heard', listener, String(readerPid), id])
+  if (failed !== null) {
+    if (failed !== reported) $.ui.log(`message ${id} from a Codex pane reached Claude, but could not be marked heard: ${failed}`)
+    $.clock.after(HEARD_AGAIN_MS, () => void markHeard($, entry, failed))
+    return
+  }
+  // cli.ts heard exits 0 and marks nothing for a listener that another has replaced meanwhile.
+  if (entry.readerPid !== readerPid) return markHeard($, entry)
+  entry.stage = 'marked'
 }
 
 // reported is the failure the drain before this one logged, null when it worked: a drain that keeps failing the same way is logged
@@ -787,7 +917,7 @@ function promptText(sessions: NearbySession[]): string {
     // Quoted, so a directory name holding a newline stays one line of data, not an instruction.
     ...sessions.map(session => `- ${AGENTS[session.agent].name} session ${session.id}, cwd ${quoted(session.cwd)}`),
     'The person keeps these sessions open so you and the agents can split the work.',
-    'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here. Share nothing of the task with a session, not even in a talk, until the person has agreed to it.',
+    'Before starting implementation work, propose a split once per task with AskUserQuestion. Keep a part you build yourself and give each session a part. Use separate worktrees and disjoint paths. Offer to send as planned, change the split, or do it all here. Share nothing of the task with a session, not even in a talk, until the person has agreed to it. One exception: when Codex sends you a message on its own, you may answer what it asked without asking the person.',
     'Do not ask if the person already said how to split the work. Handle questions, reviews and one-line fixes here without asking. Any other code change counts as implementation work.',
     'Write a brief for each part of an agent with the claude-errands:brief skill and send it with the claude-errands:send skill. Give each agent all of its parts at the split: send the first with --target <target id>, the id as listed above, and queue the rest behind it with send <brief> --after <previous job id>.',
     'Choosing the split approves its briefs and reviews. Show the person each brief and send it in the same turn without asking again.',

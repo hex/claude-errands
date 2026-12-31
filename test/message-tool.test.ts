@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { inbox } from '../src/inbox.ts'
 import type { TurnJob } from '../src/talk.ts'
 
 const SERVER = join(import.meta.dirname, 'message-server.ts')
@@ -55,6 +56,7 @@ test('the server answers initialize, ping and tools/list, answers no notificatio
   const [tool, ...others] = (tools?.result as { tools: { name: string; inputSchema: unknown; annotations: unknown }[] }).tools
   assert.deepEqual(others.map(other => other.name), ['commit_changes'])
   assert.equal(tool?.name, 'message_claude')
+  assert.partialDeepStrictEqual(tool?.inputSchema, { properties: { to: { type: 'string' } } })
   // For a destructive tool codex-cli 0.180.0 asked the person under on-request, and rejected the call under never.
   for (const annotations of [tool, ...others].map(each => each?.annotations)) assert.deepEqual(annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false })
 })
@@ -91,8 +93,11 @@ for (const [scenario, args, meta, answer, reason] of [
   ['has no text', { text: ' \n' }, THREAD_META, ofJob('turn-1')['turn-1'], 'text must be a string that is not empty'],
   ['has a blocked that is no boolean', { text: 'Hi.', blocked: 'yes' }, THREAD_META, ofJob('turn-1')['turn-1'], 'blocked must be true or false'],
   // An agent that misspells blocked must learn that its question does not count as one.
-  ['has an argument the tool does not take', { text: 'Hi.', block: true }, THREAD_META, ofJob('turn-1')['turn-1'], 'the tool takes text and blocked, not "block"'],
-  ['comes from a turn no job started', { text: 'Hi.' }, THREAD_META, { kind: 'none' }, 'no claude-errands job started this turn, so no Claude waits for a message from it'],
+  ['has an argument the tool does not take', { text: 'Hi.', block: true }, THREAD_META, ofJob('turn-1')['turn-1'], 'the tool takes text, blocked and to, not "block"'],
+  ['comes from a turn no job started', { text: 'Hi.' }, THREAD_META, { kind: 'none' }, 'No Claude Code with this plugin is open in the thread folder or above it.'],
+  ['names a listener during a job', { text: 'Hi.', to: '10-42' }, THREAD_META, ofJob('turn-1')['turn-1'], 'A job message goes to its own Claude. Leave out to.'],
+  ['names an invalid listener', { text: 'Hi.', to: '../outside' }, THREAD_META, { kind: 'none' }, 'to must be a listener id from choose'],
+  ['has no readable thread folder', { text: 'Hi.' }, { ...THREAD_META, threadId: 'missing' }, { kind: 'none' }, 'Cannot find the thread folder: thread unavailable'],
   ['comes from a turn whose job is not certain', { text: 'Hi.' }, THREAD_META, { kind: 'ambiguous', reason: 'turn-0 is missing' }, 'claude-errands cannot tell which job this turn belongs to: turn-0 is missing'],
   ['comes from a turn that cannot be looked up', { text: 'Hi.' }, THREAD_META, 'no managed Codex daemon', 'claude-errands could not look up the job of this turn: no managed Codex daemon'],
 ] as const) {
@@ -140,4 +145,47 @@ test('commit_changes returns the same commit for a repeated call in one server',
   assert.deepEqual(toolResults(replies), [expected, expected])
   assert.equal(git('rev-parse', 'HEAD^'), parent)
   assert.equal(git('show', 'HEAD:note'), 'content')
+})
+
+test('a personal turn reaches its listener, asks when tied and honors the choice, but grants no commit', t => {
+  const state = stateWithJob(t)
+  const prior = process.env.XDG_STATE_HOME
+  process.env.XDG_STATE_HOME = state
+  t.after(() => {
+    if (prior === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = prior
+  })
+  const startedAt = new Date('2026-12-16T09:20:22Z')
+  const first = inbox.listen({ pid: 10, startedAt }, state, 20)
+  const call = toolCall(1, { text: 'Read the parser.' })
+  assert.deepEqual(toolResults(serverReplies(state, {}, [call, { ...call, id: 2 }])), [
+    { kind: 'stored', messageId: 'd1' }, { kind: 'stored', messageId: 'd1' },
+  ])
+  const second = inbox.listen({ pid: 11, startedAt }, state, 20)
+  const meta = { ...THREAD_META, callId: 'call-2' }
+  const args = { text: 'Which branch?', blocked: true }
+  assert.deepEqual(toolResults(serverReplies(state, {}, [toolCall(1, args, meta)])), [
+    { kind: 'choose', listeners: [first, second].map(({ id, root, startedAt }) => ({ to: id, root, startedAt })) },
+  ])
+  const commit = { ...call, params: { name: 'commit_changes', arguments: { message: 'Save', paths: ['note'] }, _meta: meta } }
+  assert.deepEqual(toolResults(serverReplies(state, {}, [commit, toolCall(2, { ...args, to: second.id }, meta)])), [
+    { kind: 'refused', reason: 'No job started this turn.', paths: [], next: 'leave to Claude' },
+    { kind: 'stored', messageId: 'd1' },
+  ])
+  for (const listener of [first, second]) {
+    const result = inbox.unheard(listener)
+    assert.equal(result.kind, 'messages')
+    assert.equal(result.messages.length, 1)
+    const [message] = result.messages
+    assert.equal(message?.text, listener === first ? 'Read the parser.' : args.text)
+    assert.equal(message?.blocked, listener === second)
+    assert.equal(message?.cwd, state)
+  }
+})
+
+test('a direct message storage failure is unknown', t => {
+  const state = stateWithJob(t)
+  writeFileSync(join(state, 'claude-errands', 'locks'), 'not a directory')
+  const [result] = toolResults(serverReplies(state, {}, [toolCall(1, { text: 'Question' })]))
+  assert.partialDeepStrictEqual(result, { kind: 'unknown' })
 })

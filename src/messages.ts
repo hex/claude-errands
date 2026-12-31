@@ -130,14 +130,19 @@ const quotedLines = (plain: string): string[] => plain.split('\n').map(line => l
 // One agent's words as the other agent and a terminal read them, so that no line of them passes for a line of claude-errands.
 export const quoted = (text: string): string => quotedLines(plainText(text)).join('\n')
 
-const shownMessage = (message: Message): string => {
-  const characters = [...plainText(message.text)]
+// An agent's message under its id, every line of it quoted. waits: the agent cannot go on without an answer and has none. A text over
+// MAX_SHOWN_CHARACTERS is cut there, and the line after it names file, which holds the whole message.
+export const quotedMessage = ({ id, text, waits, file }: { id: string; text: string; waits: boolean; file: string }): string => {
+  const characters = [...plainText(text)]
   return [
-    `${message.id}${message.blocked && message.answeredAt === null ? ', blocked until Claude answers' : ''}:`,
+    `${id}${waits ? ', blocked until Claude answers' : ''}:`,
     ...quotedLines(characters.slice(0, MAX_SHOWN_CHARACTERS).join('')),
-    ...(characters.length <= MAX_SHOWN_CHARACTERS ? [] : [`(cut after ${counted(MAX_SHOWN_CHARACTERS)} of ${counted(characters.length)} characters; the whole message is in ${messagePath(message)})`]),
+    ...(characters.length <= MAX_SHOWN_CHARACTERS ? [] : [`(cut after ${counted(MAX_SHOWN_CHARACTERS)} of ${counted(characters.length)} characters; the whole message is in ${file})`]),
   ].join('\n')
 }
+
+const shownMessage = (message: Message): string =>
+  quotedMessage({ id: message.id, text: message.text, waits: message.blocked && message.answeredAt === null, file: messagePath(message) })
 
 // Messages as Claude and a terminal read them. Another agent wrote the text, so every line of it is quoted, and only lines
 // that are not quoted are claude-errands' own.

@@ -10,7 +10,9 @@ import type { RawTurn } from '../src/daemon.ts'
 // queueAddFails: the call answers an error, with the job left out of the queue ('rejected') or put in it ('accepted'). 'lostReply' disconnects after admission.
 // queueLost: the queue no longer holds what was added.
 // after: the state that holds once thread/read has answered `reads` times since the test last wrote the file.
+// loaded: the threads the daemon lists as open, each read as this one thread; none without it.
 export type FakeState = {
+  loaded?: string[]
   cwd: string; status: { type: string; activeFlags?: string[] }; turns: RawTurn[]
   hold?: string[]
   longHistory?: boolean
@@ -91,7 +93,7 @@ const answer = (method: string, params: Record<string, unknown>): unknown => {
       if (params.includeTurns && longHistory) {
         turns.unshift(oldTurn())
       }
-      return { thread: { name: null, cwd, preview: '', status, turns: params.includeTurns ? turns : [] } }
+      return { thread: { name: null, cwd, preview: '', status, turns: params.includeTurns ? turns : [], ephemeral: false, threadSource: 'user', recencyAt: 1_700_000_000 } }
     }
     case 'thread/turns/list': {
       const { turns, longHistory } = state()
@@ -117,7 +119,7 @@ const answer = (method: string, params: Record<string, unknown>): unknown => {
       return { deleted: true }
     }
     case 'thread/loaded/list':
-      return { data: [] }
+      return { data: state().loaded ?? [] }
     case 'thread/queue/list': {
       if (state().queueLost === true) return { data: [] }
       // A job leaves the queue when its turn starts.

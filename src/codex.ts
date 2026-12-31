@@ -2,7 +2,7 @@
 // ABOUTME: client message id, and reports the state of the turn that job started.
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as pause } from 'node:timers/promises'
-import type { JobOfTurn, SteerJob } from './talk.ts'
+import type { JobOfTurn, SteerJob, TurnJob } from './talk.ts'
 import type { JobSettings, SandboxPolicy, ThreadSettings } from './access.ts'
 import { beginTalkDelivery, droppedSettings, isTalk, loadRecord, loadSentJob, loadTalk, needsRestore, needsTalkRestore, pendingSettings, pendingTalks, recordSettings,
   recordTalkDelivery, recordTalkSettings, settleTalk, storedTalks, withSettingsLock, type NarrowedSettings, type PendingTalkSettings, type SentJob, type TalkJob } from './job.ts'
@@ -21,15 +21,21 @@ const startingJob = (turn: RawTurn): string | undefined => {
 }
 
 export const jobOfTurn: JobOfTurn = async (threadId, turnId) => {
-  const codex = await daemon()
+  return traceTurn(threadId, turnId, (await daemon()).newestTurns(threadId))
+}
+
+export const traceTurn = async (threadId: string, turnId: string, turns: AsyncIterable<RawTurn> | Iterable<RawTurn>): Promise<TurnJob> => {
   let wanted = turnId
   const chain = new Set<string>()
-  for await (const turn of codex.newestTurns(threadId)) {
+  for await (const turn of turns) {
     if (turn.id !== wanted) continue
     if (chain.size > 0 && turn.status !== 'interrupted') {
       return { kind: 'ambiguous', reason: `thread ${threadId} turn ${turnId} names a ${turn.status} ancestor ${wanted}` }
     }
     if (turn.rootTurnId === undefined || turn.rootTurnId === turn.id) {
+      if (!turn.items.some(item => item.type === 'userMessage')) {
+        return { kind: 'ambiguous', reason: `thread ${threadId} turn ${wanted} has no user message` }
+      }
       const jobId = startingJob(turn)
       return jobId === undefined ? { kind: 'none' } : { kind: 'job', jobId, turnId }
     }
@@ -37,7 +43,7 @@ export const jobOfTurn: JobOfTurn = async (threadId, turnId) => {
     wanted = turn.rootTurnId
     if (chain.has(wanted)) return { kind: 'ambiguous', reason: `thread ${threadId} repeats turn ${wanted} tracing ${turnId}` }
   }
-  if (chain.size === 0) return { kind: 'none' }
+  if (chain.size === 0) return { kind: 'ambiguous', reason: `thread ${threadId} lacks turn ${turnId}` }
   return { kind: 'ambiguous', reason: `thread ${threadId} lacks turn ${wanted} needed to trace ${turnId}` }
 }
 
@@ -585,6 +591,12 @@ export const talkTransport: TalkTransport = {
   restoreTalk: (job, mode) => withSettingsLock(job.target, job.id, () => recoverTalk(undefined, loadTalk(job.id), mode)),
 }
 
+export const threadCwd = async (target: string): Promise<string> => {
+  const thread = await (await daemon()).threadInfo(target)
+  if (isClosed(thread)) throw new TargetClosedError(target)
+  return thread.cwd
+}
+
 export const codexTransport: Transport = {
   async send(target, jobId, text, access) {
     let acquired = false
@@ -601,11 +613,7 @@ export const codexTransport: Transport = {
   async poll(target, jobId) {
     return pollThread(await daemon(), target, jobId)
   },
-  async liveCwd(target) {
-    const thread = await (await daemon()).threadInfo(target)
-    if (isClosed(thread)) throw new TargetClosedError(target)
-    return thread.cwd
-  },
+  liveCwd: threadCwd,
   async targets() {
     return listTargets(await daemon())
   },
